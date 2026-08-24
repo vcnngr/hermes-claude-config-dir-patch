@@ -13,8 +13,8 @@ Supported state (the installer matches the checkout's exact `HEAD`):
 - Hermes: `v0.20.1 (2026.8.13)`
 - upstream: `3d34b1916dac5bec5bbf9e9c0d3fd19e921728c0`
 - patch: `patches/v0.20.1/hermes-claude-config-dir-multipool.patch`
-- SHA-256: `1050ea650bc002cb00cb87e8c0a3fe32751b479e51800022180e2885a5d6bf35`
-- status: all four TESTING.md suites green; no live turn served yet
+- SHA-256: `9119642f866cfbfeab024355270e699ef4d5f9e5cfc86de7823ee38a26a774d1`
+- status: all four TESTING.md suites green; live-validated on the iMac install
 
 - Hermes: `v0.19.0 (2026.7.20)`
 - upstream: `3ef6bbd201263d354fd83ec55b3c306ded2eb72a`
