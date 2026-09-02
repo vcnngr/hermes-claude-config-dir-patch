@@ -68,9 +68,41 @@ Neither is sufficient alone. A wall-clock-only budget kills healthy long work,
 which is what the original single deadline did — it was set once before the
 loop and never reset. An idleness-only budget can never see a wedged turn,
 because a tool stuck in a loop still emits `tool_progress` heartbeats that
-would refresh it forever. The ceiling is aligned with the largest Kanban card
-budget in real use, so a card is no longer handed a runtime allowance its own
-turns cannot spend.
+would refresh it forever.
+
+The ceiling is resolved per turn rather than fixed, because aligning a constant
+with "the largest card budget in real use" only holds until the board changes:
+
+```text
+HERMES_CLAUDE_TURN_TIMEOUT           operator override, env
+agent.claude_code_turn_timeout       operator override, config.yaml
+tasks.max_runtime_seconds            the serving Kanban card's own allowance
+_DEFAULT_TURN_TIMEOUT                3600s
+```
+
+The card is read from the board named by `HERMES_KANBAN_DB`, keyed by
+`HERMES_KANBAN_TASK`. The dispatcher exports both but not the budget itself,
+and adding an env for it would extend the patch into `hermes_cli/kanban_db.py`;
+the read is read-only, bounded, and falls through to the default on any error,
+because no turn may fail over a status query. It is resolved once per turn and
+not per attempt, so a credential rotation replaying the same turn cannot let
+the deadline drift between attempts.
+
+The silence budget takes the same two overrides and is then clamped to the
+ceiling. A budget above the ceiling can never be reached, and every wedged turn
+would be reported as slow rather than stuck. Zero and negative overrides fall
+through rather than being clamped to a minimum: a ceiling of zero expires the
+turn before Claude emits a byte, so a typo must not disable the runtime.
+
+An expired deadline sets `timed_out` on the result, distinct from `interrupted`
+which an operator `/stop` also sets. The caller turns it into `failed` plus
+`failure_reason: turn_timeout`. This is not cosmetic. `cli.py` derives the
+worker exit code from `failed`; with it unset a timed-out Kanban worker exited
+`0`, and `_classify_worker_exit` — whose only evidence is the exit code — maps
+`0` on a still-`running` task to a protocol violation, whose retry guidance
+tells the next worker the work likely succeeded and only the terminal call was
+skipped. For a turn killed mid-flight that is the opposite of the truth, so the
+runtime must state the failure rather than let the reaper infer it.
 
 The idle check also requires an empty queue. Pending input is proof of life
 that simply has not been dequeued yet, and a stalled consumer must not be read

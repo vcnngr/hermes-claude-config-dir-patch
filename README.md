@@ -7,7 +7,7 @@ Supported bases:
 
 | Hermes | Upstream commit | Patch status |
 |---|---|---|
-| `v0.20.1 (2026.8.13)` | `3d34b191` | Tested, no live turn served yet |
+| `v0.20.1 (2026.8.13)` | `3d34b191` | Tested, live-validated |
 | `v0.19.0 (2026.7.20)` | `3ef6bbd2` | Tested, live-validated |
 | `v0.18.2 (2026.7.7.2)` | `226e8de8` | Tested, live-validated |
 
@@ -72,7 +72,24 @@ a shallow clone, and the count it returns is meaningless.
   healthy turn refreshes its budget however long the work runs. A separate
   absolute ceiling still ends a turn that never goes quiet, which idleness
   alone cannot see: a wedged tool keeps emitting progress. Defaults are 900s of
-  silence and a 3600s ceiling, both overridable per call.
+  silence and a 3600s ceiling.
+- The ceiling follows the work, not a constant. An operator setting wins first
+  (`HERMES_CLAUDE_TURN_TIMEOUT`, then `agent.claude_code_turn_timeout` in
+  `config.yaml`); otherwise a Kanban worker inherits its own card's
+  `max_runtime_seconds`. A card budgeted for three hours used to be handed a
+  one-hour turn and could not finish however well it behaved. The silence
+  budget takes the same overrides (`HERMES_CLAUDE_IDLE_TIMEOUT`,
+  `agent.claude_code_idle_timeout`) and is clamped to the ceiling, since a
+  budget that can never be reached would report every wedged turn as merely
+  slow.
+- An expired deadline is reported as a failed run. The result carries
+  `failed` and `failure_reason: turn_timeout`, so the CLI exits non-zero.
+  Without that the worker exited `0` and the Kanban reaper — whose only
+  evidence is the exit code — filed the turn as "exited cleanly without
+  calling `kanban_complete`: protocol violation", then told the retry the work
+  had probably succeeded and only the paperwork was skipped. The opposite of
+  what happens to a turn killed mid-flight. An operator `/stop` sets
+  `interrupted` but not `timed_out`, and is not reported as a failure.
 - Work already produced survives a cut turn. A turn that ends early never emits
   its terminal `result` payload, so the last completed assistant message is
   promoted to the response instead of the caller receiving only an error
@@ -123,7 +140,7 @@ Patch SHA-256, per base:
 ```text
 v0.18.2  497d641040a2b72a7cdd93b8108012f2aab4c73fafa1b075c3d9c290baf8da9c
 v0.19.0  3bf6a0ee3df30b95c4c744bd9d831ba4b862fccbeff3d9e68b25666d9572d1dd
-v0.20.1  1050ea650bc002cb00cb87e8c0a3fe32751b479e51800022180e2885a5d6bf35
+v0.20.1  9119642f866cfbfeab024355270e699ef4d5f9e5cfc86de7823ee38a26a774d1
 ```
 
 ## Configure one Hermes profile

@@ -1,5 +1,93 @@
 # Testing
 
+## Turn ceiling: card-derived budget and honest timeout reporting
+
+The silence/ceiling split below fixed the 900s wall. The residual is the
+ceiling itself, and it showed up in `kanban.db` as a wall, not a distribution.
+Run durations across `1480` recorded runs:
+
+| Band | Runs | Min | Max |
+|---|---|---|---|
+| `<5m` | 439 | 0s | 299s |
+| `5-15m` | 642 | 300s | 898s |
+| `15-30m` | 293 | 901s | 1778s |
+| `30-58m` | 59 | 1804s | 3413s |
+| `58-62m` | **35** | 3606s | 3670s |
+| `>62m` | 6 | 3793s | 11449s |
+
+Outcome of those 35: `34 crashed`, `1 completed`, mean `3643s`. Below 3500s
+the board runs `876 completed` against `319 crashed`. Above it, nothing
+completes. Every one of the 34 carried the same error:
+
+```text
+worker exited cleanly (rc=0) without calling kanban_complete or kanban_block
+— protocol violation
+```
+
+Two distinct defects produced that, and the misdiagnosis is the worse one.
+
+**The ceiling was a constant.** `_DEFAULT_TURN_TIMEOUT = 3600.0` was, per its
+own comment, "aligned with the largest Kanban card budget actually in use".
+That alignment expired: `max_runtime_seconds` on the board now reads
+`(null) 972 | 3000 24 | 3600 9 | 2400 8 | 10800 7 | 3300 5`. Seven cards are
+budgeted for three hours and could not finish however well they behaved — the
+board granted three hours, the turn died at one. The ceiling now resolves
+operator setting first (`HERMES_CLAUDE_TURN_TIMEOUT`, then
+`agent.claude_code_turn_timeout`), then the serving card's own
+`max_runtime_seconds`, then the default. The card is read straight from the
+board: the dispatcher exports `HERMES_KANBAN_TASK` and `HERMES_KANBAN_DB` but
+not the budget, and adding an env for it would have widened the patch into
+`hermes_cli/kanban_db.py`. Verified against the live board — a real card at
+`10800` resolves to `10800.0`, and an env override to `7200` outranks it.
+
+**An expired deadline did not say it had failed.** `run_claude_code_turn`
+returned `completed=False, partial=True, error=...` and nothing else. `cli.py`
+gates the worker exit code on `result.get("failed")`, which was never set, so
+the worker exited `0`. `_classify_worker_exit` sees only the exit code, maps
+`0` to `clean_exit`, and — the task still being `running` — files a protocol
+violation whose retry guidance is *"If the prior run already did the work,
+verify it and report the result via kanban_complete"*. Precisely wrong for a
+turn killed mid-flight. The result now carries `failed` and
+`failure_reason: turn_timeout`.
+
+A `timed_out` flag on `ClaudeTurnResult` carries this. `interrupted` could not:
+an operator `/stop` sets it too, and a cancellation is not a failed run.
+
+Two design points worth recording:
+
+- The silence budget is clamped to the ceiling. A budget above it can never be
+  reached, so every wedged turn would be reported as "slow" rather than
+  "stuck" — the operator would read the wrong diagnosis.
+- A zero or negative override falls through to the next source rather than
+  being honoured. A ceiling of zero expires the turn before Claude emits its
+  first byte, so an operator typo would silently disable the runtime.
+
+Fourteen regression tests, both new guarantees verified by mutation: disabling
+the `failed` stamp fails `test_timed_out_turn_is_reported_as_a_failed_run`, and
+reverting the `run_turn` call to its no-argument form fails
+`test_the_resolved_budget_reaches_the_session`. The board read is covered for
+a missing database and for an absent card, both falling back to the default —
+no turn may fail because a status query did not answer.
+
+Suite counts after the change, against the `v0.20.1` baselines below:
+
+| Group | before | after |
+|---|---|---|
+| adapter/pool/runtime/MCP | `120` | `134` |
+| runtime provider + run_agent | `301` | `301` |
+| credential hydration | `193` | `193` |
+| gateway/Kanban/runtime | `103` | `117` |
+
+`745` tests, no failures. The two `+14` groups share the same two test files.
+The generated patch still applies forward on a pristine `3d34b191` worktree and
+reproduces the tested tree byte-for-byte across all 25 files.
+
+Not attempted: a dedicated exit-code sentinel for a timeout, alongside
+`KANBAN_RATE_LIMIT_EXIT_CODE`, which would let the dispatcher requeue a
+timed-out card without spending its failure budget. That needs
+`hermes_cli/kanban_db.py` and `cli.py`, neither of which the patch touches
+today, and the exit-code fix already removes the false protocol violation.
+
 ## Turn-timeout fix
 
 Measured on the production host before changing anything: `134` occurrences of

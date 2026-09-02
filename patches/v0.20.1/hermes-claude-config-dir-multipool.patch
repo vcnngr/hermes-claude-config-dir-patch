@@ -590,10 +590,10 @@ index 3c36ee3b9..ddd876af3 100644
          existing = {}
 diff --git a/agent/claude_runtime.py b/agent/claude_runtime.py
 new file mode 100644
-index 000000000..8905cc763
+index 000000000..bbc88489e
 --- /dev/null
 +++ b/agent/claude_runtime.py
-@@ -0,0 +1,442 @@
+@@ -0,0 +1,555 @@
 +"""Claude Code external-agent runtime.
 +
 +This path bypasses Hermes' model/tool loop.  Claude Code receives the complete
@@ -606,7 +606,7 @@ index 000000000..8905cc763
 +import logging
 +import os
 +import platform
-+from typing import Any, Dict, List
++from typing import Any, Dict, List, Optional, Tuple
 +
 +
 +logger = logging.getLogger(__name__)
@@ -617,6 +617,95 @@ index 000000000..8905cc763
 +        return max(int(value or 0), 0)
 +    except (TypeError, ValueError):
 +        return 0
++
++
++def _positive_seconds(value: Any) -> Optional[float]:
++    """A duration override, or None when absent or not a usable number.
++
++    Zero and negatives are rejected rather than clamped: a deadline of zero
++    would expire the turn before Claude emits its first byte, so an operator
++    typo must fall through to the next source instead of disabling the runtime.
++    """
++    try:
++        seconds = float(value)
++    except (TypeError, ValueError):
++        return None
++    return seconds if seconds > 0 else None
++
++
++def _kanban_card_runtime_allowance() -> Optional[float]:
++    """The runtime budget the board gave the card this worker is serving.
++
++    A Kanban card carries its own ``max_runtime_seconds``, but the dispatcher
++    puts the task id and board path in the worker environment without the
++    budget itself, so read it from the board directly.  Without this the turn
++    ceiling is a constant and a card budgeted for three hours is handed a
++    one-hour turn: it cannot finish however well it behaves.
++
++    Read-only and best-effort — the board is a live database owned by the
++    dispatcher, and no turn should fail because a status query did not answer.
++    """
++    task_id = str(os.environ.get("HERMES_KANBAN_TASK") or "").strip()
++    db_path = str(os.environ.get("HERMES_KANBAN_DB") or "").strip()
++    if not task_id or not db_path:
++        return None
++    conn = None
++    try:
++        import sqlite3
++
++        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
++        row = conn.execute(
++            "SELECT max_runtime_seconds FROM tasks WHERE id = ?", (task_id,)
++        ).fetchone()
++    except Exception:
++        logger.debug("Could not read the Kanban runtime allowance", exc_info=True)
++        return None
++    finally:
++        if conn is not None:
++            try:
++                conn.close()
++            except Exception:
++                pass
++    return _positive_seconds(row[0]) if row else None
++
++
++def _resolve_turn_budget() -> Tuple[float, float]:
++    """Return ``(ceiling, silence_budget)`` for one Claude Code turn, seconds.
++
++    Precedence for the ceiling: an explicit operator setting wins — env first,
++    then ``agent.claude_code_turn_timeout`` in config.yaml — otherwise a Kanban
++    worker inherits its own card's allowance, otherwise the transport default.
++    The silence budget has no card equivalent, so it takes only the override.
++    """
++    from agent.transports.claude_code_session import (
++        _DEFAULT_IDLE_TIMEOUT,
++        _DEFAULT_TURN_TIMEOUT,
++    )
++
++    agent_cfg: Dict[str, Any] = {}
++    try:
++        from hermes_cli.config import load_config_readonly
++
++        agent_cfg = (load_config_readonly() or {}).get("agent") or {}
++    except Exception:
++        logger.debug("Could not read the Claude turn budget from config", exc_info=True)
++
++    timeout = (
++        _positive_seconds(os.environ.get("HERMES_CLAUDE_TURN_TIMEOUT"))
++        or _positive_seconds(agent_cfg.get("claude_code_turn_timeout"))
++        or _kanban_card_runtime_allowance()
++        or _DEFAULT_TURN_TIMEOUT
++    )
++    idle_timeout = (
++        _positive_seconds(os.environ.get("HERMES_CLAUDE_IDLE_TIMEOUT"))
++        or _positive_seconds(agent_cfg.get("claude_code_idle_timeout"))
++        or _DEFAULT_IDLE_TIMEOUT
++    )
++    # A silence budget above the ceiling can never be reached, so a wedged turn
++    # would be reported as "slow" instead of "stuck" and the operator would
++    # read the wrong diagnosis. Clamp rather than reject: the ceiling is the
++    # setting the operator chose deliberately.
++    return timeout, min(idle_timeout, timeout)
 +
 +
 +def _selected_claude_config_dir(agent) -> str:
@@ -880,6 +969,10 @@ index 000000000..8905cc763
 +    attempts = 0
 +    turn = None
 +    tried_dirs: set[str] = set()
++    # Resolved once per turn, not per attempt: a credential rotation replays
++    # the same turn, and re-reading the board mid-failover would let the
++    # deadline drift between attempts.
++    turn_timeout, idle_timeout = _resolve_turn_budget()
 +
 +    while attempts < max_attempts:
 +        config_dir = _selected_claude_config_dir(agent)
@@ -906,7 +999,11 @@ index 000000000..8905cc763
 +        )
 +        agent._claude_code_session = session
 +        try:
-+            turn = session.run_turn(prompt=prompt)
++            turn = session.run_turn(
++                prompt=prompt,
++                timeout=turn_timeout,
++                idle_timeout=idle_timeout,
++            )
 +        finally:
 +            session.close()
 +            if getattr(agent, "_claude_code_session", None) is session:
@@ -1022,7 +1119,7 @@ index 000000000..8905cc763
 +        # inferring salvage from their presence renders it twice — including
 +        # the subscription-cap notice, whose whole point is to read cleanly.
 +        final_response = f"{delivery_text}\n\n[{turn.error}]"
-+    return {
++    response = {
 +        "final_response": final_response,
 +        "messages": messages,
 +        "api_calls": attempts,
@@ -1033,6 +1130,22 @@ index 000000000..8905cc763
 +        "claude_session_id": turn.session_id,
 +        **usage_result,
 +    }
++    if getattr(turn, "timed_out", False):
++        # A turn cut by its own deadline is a failed run and has to say so on
++        # the way out. Without this the dict carries only completed=False, the
++        # CLI takes the 0/1 contract's success branch, and a Kanban worker
++        # exits 0 — which the dispatcher's reaper, whose only evidence is the
++        # exit code, files as "worker exited cleanly without calling
++        # kanban_complete — protocol violation". The retry is then told the
++        # work probably succeeded and only the paperwork was skipped, the
++        # opposite of what happened to a turn killed mid-flight.
++        #
++        # Deliberately not gated on HERMES_KANBAN_TASK: an expired deadline is
++        # a failure on every surface, and the interactive paths already treat
++        # this result as partial.
++        response["failed"] = True
++        response["failure_reason"] = "turn_timeout"
++    return response
 +
 +
 +__all__ = ["run_claude_code_turn"]
@@ -1402,10 +1515,10 @@ index 4c0e35d58..390c58d6d 100644
      ))
 diff --git a/agent/transports/claude_code_session.py b/agent/transports/claude_code_session.py
 new file mode 100644
-index 000000000..ddbb73120
+index 000000000..75abba912
 --- /dev/null
 +++ b/agent/transports/claude_code_session.py
-@@ -0,0 +1,804 @@
+@@ -0,0 +1,810 @@
 +"""Streaming Claude Code runtime for Hermes.
 +
 +Claude Code owns the agent loop and executes its native tools.  This module
@@ -1720,6 +1833,11 @@ index 000000000..ddbb73120
 +    interrupted: bool = False
 +    should_retire: bool = False
 +    side_effects_possible: bool = False
++    # True when this turn was ended by one of its own deadlines rather than by
++    # Claude. Distinct from ``interrupted``, which a user /stop also sets: the
++    # caller has to tell "the operator cut this" from "we cut this", because
++    # only the latter is a failed run the worker must report as such.
++    timed_out: bool = False
 +
 +
 +class ClaudeEventProjector:
@@ -2031,6 +2149,7 @@ index 000000000..ddbb73120
 +                    result.status_code = 504
 +                    result.interrupted = True
 +                    result.should_retire = True
++                    result.timed_out = True
 +                    self.request_interrupt()
 +                    break
 +            try:
@@ -3263,14 +3382,15 @@ index 61f9e4274..7543adceb 100644
          """402 (billing) should immediately rotate, no retry-first."""
 diff --git a/tests/agent/transports/test_claude_code_session.py b/tests/agent/transports/test_claude_code_session.py
 new file mode 100644
-index 000000000..fb4216fe3
+index 000000000..724417ffd
 --- /dev/null
 +++ b/tests/agent/transports/test_claude_code_session.py
-@@ -0,0 +1,699 @@
+@@ -0,0 +1,752 @@
 +from __future__ import annotations
 +
 +import json
 +import subprocess
++import threading
 +import time
 +from datetime import datetime
 +from zoneinfo import ZoneInfo
@@ -3966,6 +4086,58 @@ index 000000000..fb4216fe3
 +    assert json.loads(server_env["HERMES_EXTERNAL_DISABLED_TOOLSETS"]) == [
 +        "browser"
 +    ]
++
++
++def test_ceiling_expiry_is_marked_as_a_timeout(monkeypatch, tmp_path):
++    # `interrupted` alone cannot carry this: a user /stop sets it too, and the
++    # caller has to tell an operator cancellation from a deadline it enforced
++    # itself before it can report the run as failed.
++    lines = [(0.05, _line({"type": "tool_progress", "tool_name": "Bash"}))] * 200
++    process = _ScheduledProcess(lines)
++    session = _session_over(monkeypatch, tmp_path, process)
++
++    result = session.run_turn(prompt="hello", timeout=1.0, idle_timeout=30.0)
++
++    assert result.timed_out is True
++    assert "exceeded its 1s ceiling" in result.error
++
++
++def test_silence_expiry_is_marked_as_a_timeout(monkeypatch, tmp_path):
++    process = _ScheduledProcess([])
++    session = _session_over(monkeypatch, tmp_path, process)
++
++    result = session.run_turn(prompt="hello", timeout=30.0, idle_timeout=1.0)
++
++    assert result.timed_out is True
++    assert "went silent for 1s" in result.error
++
++
++def test_a_delivered_turn_is_never_marked_as_a_timeout(monkeypatch, tmp_path):
++    process = _FakeProcess([
++        _line({"type": "result", "subtype": "success", "result": "done"}),
++    ])
++    session = _session_over(monkeypatch, tmp_path, process)
++
++    result = session.run_turn(prompt="hello", timeout=30.0, idle_timeout=30.0)
++
++    assert result.error is None
++    assert result.timed_out is False
++
++
++def test_user_interrupt_is_not_marked_as_a_timeout(monkeypatch, tmp_path):
++    # A /stop must not be filed as a failed run: the operator ended this turn
++    # deliberately, and the card it was serving is not broken. The interrupt
++    # has to arrive *during* the turn — run_turn clears the event on entry, so
++    # requesting it beforehand would prove nothing.
++    process = _ScheduledProcess([(0.05, _line({"type": "tool_progress"}))] * 100)
++    session = _session_over(monkeypatch, tmp_path, process)
++    threading.Timer(0.3, session.request_interrupt).start()
++
++    result = session.run_turn(prompt="hello", timeout=30.0, idle_timeout=30.0)
++
++    assert result.interrupted is True
++    assert result.timed_out is False
++    assert result.error is None
 diff --git a/tests/agent/transports/test_hermes_tools_mcp_server.py b/tests/agent/transports/test_hermes_tools_mcp_server.py
 index 09eeff2d9..86b1bc127 100644
 --- a/tests/agent/transports/test_hermes_tools_mcp_server.py
@@ -4520,10 +4692,10 @@ index 0e423d0cd..2190ee6a1 100644
      generic env-var step.  The copilot step handles the duplicate-source
 diff --git a/tests/run_agent/test_claude_code_runtime.py b/tests/run_agent/test_claude_code_runtime.py
 new file mode 100644
-index 000000000..0212cbb6a
+index 000000000..8586023b6
 --- /dev/null
 +++ b/tests/run_agent/test_claude_code_runtime.py
-@@ -0,0 +1,396 @@
+@@ -0,0 +1,582 @@
 +from __future__ import annotations
 +
 +from pathlib import Path
@@ -4532,7 +4704,13 @@ index 000000000..0212cbb6a
 +
 +import run_agent
 +from agent.credential_pool import PooledCredential
-+from agent.transports.claude_code_session import ClaudeCodeSession, ClaudeTurnResult
++from agent.claude_runtime import _resolve_turn_budget
++from agent.transports.claude_code_session import (
++    _DEFAULT_IDLE_TIMEOUT,
++    _DEFAULT_TURN_TIMEOUT,
++    ClaudeCodeSession,
++    ClaudeTurnResult,
++)
 +from hermes_cli.runtime_provider import _VALID_API_MODES, _resolve_runtime_from_pool_entry
 +
 +
@@ -4596,7 +4774,7 @@ index 000000000..0212cbb6a
 +
 +
 +def test_agent_runtime_streams_and_never_reexecutes_projected_tools(monkeypatch):
-+    def fake_run_turn(self, *, prompt, timeout=900.0):
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
 +        self.on_text_delta("work")
 +        self.on_tool_started("Bash", {"command": "printf ok"})
 +        self.on_tool_completed("Bash")
@@ -4665,7 +4843,7 @@ index 000000000..0212cbb6a
 +    answer = "GPU status and the independent review plan."
 +    wake_ack = "Waiting. The harness will wake me on task completion."
 +
-+    def fake_run_turn(self, *, prompt, timeout=900.0):
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
 +        return ClaudeTurnResult(
 +            final_text=wake_ack,
 +            projected_messages=[
@@ -4778,7 +4956,7 @@ index 000000000..0212cbb6a
 +        lambda config_dir: f"token:{Path(config_dir).name}",
 +    )
 +
-+    def fake_run_turn(self, *, prompt, timeout=900.0):
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
 +        calls.append((self.claude_config_dir, self.oauth_token))
 +        if self.claude_config_dir.endswith("claude-a"):
 +            return ClaudeTurnResult(
@@ -4829,7 +5007,7 @@ index 000000000..0212cbb6a
 +        lambda config_dir: f"token:{Path(config_dir).name}",
 +    )
 +
-+    def fake_run_turn(self, *, prompt, timeout=900.0):
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
 +        if self.claude_config_dir.endswith("claude-capped"):
 +            notice = "You've hit your weekly limit · resets Jul 31 at 4am (Europe/Rome)"
 +            return ClaudeTurnResult(
@@ -4870,7 +5048,7 @@ index 000000000..0212cbb6a
 +    """With the pool dry the cap still must not read as a completed turn."""
 +    notice = "You've hit your weekly limit · resets Jul 31 at 4am (Europe/Rome)"
 +
-+    def fake_run_turn(self, *, prompt, timeout=900.0):
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
 +        return ClaudeTurnResult(final_text=notice, error=notice, status_code=429)
 +
 +    monkeypatch.setattr(ClaudeCodeSession, "run_turn", fake_run_turn)
@@ -4888,7 +5066,7 @@ index 000000000..0212cbb6a
 +
 +
 +def test_failover_never_replays_after_native_tool_started(monkeypatch):
-+    def fake_run_turn(self, *, prompt, timeout=900.0):
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
 +        return ClaudeTurnResult(
 +            error="rate limit after tool",
 +            status_code=429,
@@ -4920,6 +5098,186 @@ index 000000000..0212cbb6a
 +    assert result["completed"] is False
 +    assert result["partial"] is True
 +    agent._recover_with_credential_pool.assert_not_called()
++
++
++def _board_with_allowance(tmp_path, task_id, allowance):
++    """A minimal Kanban board carrying one card's runtime budget."""
++    import sqlite3
++
++    db_path = tmp_path / "kanban.db"
++    conn = sqlite3.connect(db_path)
++    conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, max_runtime_seconds INTEGER)")
++    conn.execute(
++        "INSERT INTO tasks (id, max_runtime_seconds) VALUES (?, ?)",
++        (task_id, allowance),
++    )
++    conn.commit()
++    conn.close()
++    return db_path
++
++
++def _clear_budget_env(monkeypatch):
++    for name in (
++        "HERMES_CLAUDE_TURN_TIMEOUT",
++        "HERMES_CLAUDE_IDLE_TIMEOUT",
++        "HERMES_KANBAN_TASK",
++        "HERMES_KANBAN_DB",
++    ):
++        monkeypatch.delenv(name, raising=False)
++
++
++def _no_config(monkeypatch):
++    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: {})
++
++
++def test_turn_budget_falls_back_to_the_transport_defaults(monkeypatch):
++    _clear_budget_env(monkeypatch)
++    _no_config(monkeypatch)
++
++    assert _resolve_turn_budget() == (_DEFAULT_TURN_TIMEOUT, _DEFAULT_IDLE_TIMEOUT)
++
++
++def test_kanban_card_allowance_raises_the_turn_ceiling(monkeypatch, tmp_path):
++    """Regression for the production wall.
++
++    Cards budgeted above the constant ceiling could not finish however well
++    they behaved: the board handed out three hours and the turn died at one.
++    """
++    _clear_budget_env(monkeypatch)
++    _no_config(monkeypatch)
++    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_long")
++    monkeypatch.setenv(
++        "HERMES_KANBAN_DB", str(_board_with_allowance(tmp_path, "t_long", 10800))
++    )
++
++    assert _resolve_turn_budget()[0] == 10800.0
++
++
++def test_operator_override_outranks_the_card_allowance(monkeypatch, tmp_path):
++    _clear_budget_env(monkeypatch)
++    _no_config(monkeypatch)
++    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_long")
++    monkeypatch.setenv(
++        "HERMES_KANBAN_DB", str(_board_with_allowance(tmp_path, "t_long", 10800))
++    )
++    monkeypatch.setenv("HERMES_CLAUDE_TURN_TIMEOUT", "7200")
++
++    assert _resolve_turn_budget()[0] == 7200.0
++
++
++def test_env_outranks_config_for_the_turn_ceiling(monkeypatch):
++    _clear_budget_env(monkeypatch)
++    monkeypatch.setattr(
++        "hermes_cli.config.load_config_readonly",
++        lambda: {"agent": {"claude_code_turn_timeout": 5400}},
++    )
++    assert _resolve_turn_budget()[0] == 5400.0
++
++    monkeypatch.setenv("HERMES_CLAUDE_TURN_TIMEOUT", "1800")
++    assert _resolve_turn_budget()[0] == 1800.0
++
++
++def test_an_unusable_override_falls_through_instead_of_disabling_the_turn(monkeypatch):
++    # Zero would expire the turn before Claude emits its first byte, so an
++    # operator typo must not be honoured as a deadline.
++    _clear_budget_env(monkeypatch)
++    _no_config(monkeypatch)
++    for bad in ("0", "-1", "later", ""):
++        monkeypatch.setenv("HERMES_CLAUDE_TURN_TIMEOUT", bad)
++        assert _resolve_turn_budget()[0] == _DEFAULT_TURN_TIMEOUT
++
++
++def test_a_missing_board_does_not_break_the_turn(monkeypatch, tmp_path):
++    _clear_budget_env(monkeypatch)
++    _no_config(monkeypatch)
++    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_absent")
++    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "nowhere.db"))
++
++    assert _resolve_turn_budget()[0] == _DEFAULT_TURN_TIMEOUT
++
++
++def test_silence_budget_never_outlives_the_ceiling(monkeypatch):
++    # A silence budget above the ceiling can never be reached, so every wedged
++    # turn would be reported as "slow" instead of "stuck".
++    _clear_budget_env(monkeypatch)
++    _no_config(monkeypatch)
++    monkeypatch.setenv("HERMES_CLAUDE_TURN_TIMEOUT", "60")
++
++    assert _resolve_turn_budget() == (60.0, 60.0)
++
++
++def test_timed_out_turn_is_reported_as_a_failed_run(monkeypatch):
++    """The core regression.
++
++    A turn killed by its own deadline used to return completed=False and
++    nothing else, so the CLI exited 0 and the Kanban reaper — which sees only
++    the exit code — filed it as "exited cleanly without calling
++    kanban_complete: protocol violation", telling the retry the work had
++    probably succeeded.
++    """
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
++        return ClaudeTurnResult(
++            error="Claude Code turn exceeded its 3600s ceiling",
++            status_code=504,
++            interrupted=True,
++            should_retire=True,
++            timed_out=True,
++        )
++
++    monkeypatch.setattr(ClaudeCodeSession, "run_turn", fake_run_turn)
++    agent = _make_agent()
++    pool = MagicMock()
++    pool.entries.return_value = [SimpleNamespace()]
++    agent._credential_pool = pool
++
++    result = agent.run_conversation("work for an hour")
++
++    assert result["failed"] is True
++    assert result["failure_reason"] == "turn_timeout"
++    assert result["completed"] is False
++
++
++def test_an_ordinary_error_is_not_reported_as_a_timeout(monkeypatch):
++    # The stamp must stay pinned to the deadline. A cap notice or an auth
++    # failure is a different class of failure and is routed elsewhere.
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
++        return ClaudeTurnResult(error="not logged in", status_code=401)
++
++    monkeypatch.setattr(ClaudeCodeSession, "run_turn", fake_run_turn)
++    agent = _make_agent()
++    pool = MagicMock()
++    pool.entries.return_value = [SimpleNamespace()]
++    agent._credential_pool = pool
++    agent._recover_with_credential_pool = MagicMock(return_value=(False, False))
++
++    result = agent.run_conversation("annotate")
++
++    assert result.get("failure_reason") is None
++    assert result.get("failed") is not True
++
++
++def test_the_resolved_budget_reaches_the_session(monkeypatch):
++    # Resolving the budget is worthless if the transport never receives it.
++    _clear_budget_env(monkeypatch)
++    _no_config(monkeypatch)
++    monkeypatch.setenv("HERMES_CLAUDE_TURN_TIMEOUT", "1234")
++    monkeypatch.setenv("HERMES_CLAUDE_IDLE_TIMEOUT", "56")
++    seen = {}
++
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
++        seen["timeout"] = timeout
++        seen["idle_timeout"] = idle_timeout
++        return ClaudeTurnResult(final_text="ok")
++
++    monkeypatch.setattr(ClaudeCodeSession, "run_turn", fake_run_turn)
++    agent = _make_agent()
++    pool = MagicMock()
++    pool.entries.return_value = [SimpleNamespace()]
++    agent._credential_pool = pool
++    with patch.object(agent, "_spawn_background_review", return_value=None):
++        agent.run_conversation("hello")
++
++    assert seen == {"timeout": 1234.0, "idle_timeout": 56.0}
 diff --git a/tests/run_agent/test_run_agent.py b/tests/run_agent/test_run_agent.py
 index 17243d893..6279d96c9 100644
 --- a/tests/run_agent/test_run_agent.py
