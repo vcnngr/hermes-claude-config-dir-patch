@@ -6,8 +6,10 @@ remote bootstrap script. It uses Python's standard library and the local
 
 ## Supported scope
 
-The current manifest accepts only Hermes `v0.18.2 (2026.7.7.2)` at upstream
-commit `226e8de8`. The Hermes checkout defaults to `~/.hermes/hermes-agent`;
+Installer v0.2.0 supports Hermes v1.1.2, v0.20.1, v0.19.0 and v0.18.2 at the
+exact commits in [the manifest](../patches/manifest.json). For `setup-tokens`,
+use the target Hermes virtualenv Python to load its dependencies. Substitute
+`.venv` for `venv` if needed. The checkout defaults to `~/.hermes/hermes-agent`;
 override it with global `--hermes-dir`. The Hermes data root defaults to
 `~/.hermes`; override it with global `--hermes-home`.
 
@@ -33,7 +35,7 @@ python3 scripts/hermes_patch.py configure-profile \
   --label claude-team
 
 # Run the official flow for selected configured rows on macOS
-python3 scripts/hermes_patch.py setup-tokens \
+~/.hermes/hermes-agent/venv/bin/python scripts/hermes_patch.py setup-tokens \
   --profile YOUR_PROFILE \
   --slot 1
 

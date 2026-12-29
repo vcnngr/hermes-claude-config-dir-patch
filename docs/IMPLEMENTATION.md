@@ -1,5 +1,16 @@
 # Implementation
 
+## Hermes v1.1.2
+
+Upstream has a Claude CLI integration and an ambient login reader. The
+Anthropic pool still treats that login as a singleton. This patch maps
+explicit directories to separate rows in `agent/credential_pool/seeding.py`.
+`agent/claude_accounts.py` handles scoped Keychain and file reads. The
+runtime hands the chosen directory to Claude Code. Existing external-login
+opt-outs still apply. The MCP bridge uses the active profile's home and
+respects disabled toolsets. Kanban origin matching lives in
+`gateway/kanban_watchers_notifier.py`.
+
 ## Problem
 
 Unpatched Hermes reads one ambient Claude Code identity:
@@ -188,16 +199,16 @@ partial instead of risking duplicate writes or commands.
 
 ## Persistence boundary
 
-Claude Code credentials are borrowed sources. Pool load hydrates access and
-refresh tokens in memory. `auth.json` persists:
+Claude Code credentials are borrowed sources. The v1.1.2 scoped pool loads
+valid access tokens in memory. `auth.json` persists:
 
 - id, label, auth type, priority, source;
 - normalized `claude_config_dir`;
 - expiry/status/request counters;
 - non-reversible secret fingerprint.
 
-It does not persist access or refresh tokens. Refresh writes back only to the
-entry's selected Claude config directory.
+It does not persist access or refresh tokens. On v1.1.2 Claude Code manages
+renewal for scoped logins. Earlier ports include directory-specific refresh.
 
 Hermes setup-tokens also never enter `auth.json`. Their config-scoped Keychain
 items contain the token plus creation/expiry metadata and do not overwrite or
@@ -210,7 +221,7 @@ suppression, cooldown, and removal can therefore operate independently per
 account. A suppression for literal `claude_code` disables only implicit
 default-directory discovery; scoped rows remain available.
 
-## Touched upstream modules
+## Touched upstream modules in the 0.x ports
 
 - `agent/anthropic_adapter.py`: path normalization, service derivation,
   directory-aware reads/writes/refresh, setup-token Keychain storage.

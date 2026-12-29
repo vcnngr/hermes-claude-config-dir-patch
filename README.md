@@ -7,21 +7,20 @@ Supported bases:
 
 | Hermes | Upstream commit | Patch status |
 |---|---|---|
+| `v1.1.2` | `d8778557` | 309 tests passed; live Claude inference unverified |
 | `v0.20.1 (2026.8.13)` | `3d34b191` | Tested, no live turn served yet |
 | `v0.19.0 (2026.7.20)` | `3ef6bbd2` | Tested, live-validated |
 | `v0.18.2 (2026.7.7.2)` | `226e8de8` | Tested, live-validated |
 
-The installer selects the entry matching the checkout's exact `HEAD`, so both
-bases stay installable and an older installation stays recoverable.
-
-`hermes update` does not stop on the release tag. It tracks upstream `main`,
-which is thousands of commits past it, so the patch will not apply and the
-installer refuses the base as unsupported. That refusal is the guard working.
-Check out the commit named in `patches/manifest.json` before installing:
+The installer checks the exact Git commit in `patches/manifest.json`.
+Use a clean Hermes source checkout with the dependencies for that release.
+If you already run a supported commit, skip this checkout step. Otherwise,
+back up local changes and fetch the tag before selecting the v1.1.2 base:
 
 ```bash
 cd ~/.hermes/hermes-agent
-git checkout 3d34b1916dac5bec5bbf9e9c0d3fd19e921728c0
+git fetch origin tag v1.1.2
+git checkout --detach d8778557d325ba4ad5c7da02ec9717c7e7b72e66
 ```
 
 Do not size that gap with `git rev-list --count` on the Hermes checkout: it is
@@ -39,7 +38,8 @@ a shallow clone, and the count it returns is meaningless.
   read from `<claude_config_dir>/.credentials.json` instead. Without this the
   runtime passes an empty `CLAUDE_CODE_OAUTH_TOKEN` and `claude -p` falls back
   to an interactive login.
-- Refresh/sync written back only to the matching Claude config directory.
+- On v1.1.2, scoped rows borrow valid access tokens and leave login renewal
+  to Claude Code. Sign in again in the affected directory if its login expires.
 - Metadata and fingerprints in Hermes `auth.json`; no copied OAuth tokens.
 - Backward-compatible default `~/.claude` behavior.
 - Inference through official `claude -p --output-format stream-json`, using the
@@ -93,13 +93,13 @@ default directory keeps `source: "claude_code"`.
 ## Install
 
 Latest stable installer release:
-[Hermes Patch Installer v0.1.0](https://github.com/vcnngr/hermes-claude-config-dir-patch/releases/tag/installer-v0.1.0).
+[Hermes Patch Installer v0.2.0](https://github.com/vcnngr/hermes-claude-config-dir-patch/releases/tag/installer-v0.2.0).
 
 Preferred path: clone the immutable release tag, run the read-only doctor,
 then install the manifest-pinned patch:
 
 ```bash
-git clone --branch installer-v0.1.0 --depth 1 \
+git clone --branch installer-v0.2.0 --depth 1 \
   https://github.com/vcnngr/hermes-claude-config-dir-patch.git
 cd hermes-claude-config-dir-patch
 git rev-parse HEAD
@@ -107,11 +107,7 @@ python3 scripts/hermes_patch.py doctor
 python3 scripts/hermes_patch.py install
 ```
 
-Expected release commit:
-
-```text
-e6cfbefcd16adc96bd43d79b77d49eb297876472
-```
+Check the printed commit against the release tag on GitHub.
 
 The installer accepts only a manifest-listed Hermes commit, verifies the local
 patch SHA-256, refuses overlapping checkout changes, and is idempotent. It
@@ -124,6 +120,7 @@ Patch SHA-256, per base:
 v0.18.2  497d641040a2b72a7cdd93b8108012f2aab4c73fafa1b075c3d9c290baf8da9c
 v0.19.0  3bf6a0ee3df30b95c4c744bd9d831ba4b862fccbeff3d9e68b25666d9572d1dd
 v0.20.1  1050ea650bc002cb00cb87e8c0a3fe32751b479e51800022180e2885a5d6bf35
+v1.1.2   76001de87c26bc5c185fb94216cceadee5e5073b818aed76ba348b4afb47c35a
 ```
 
 ## Configure one Hermes profile
@@ -173,13 +170,16 @@ optional setup-token below. Hermes reads its matching credential on pool load.
 
 ### Optional one-year setup-token
 
+Use the Python interpreter from the patched Hermes checkout for this command.
+If your environment is named `.venv`, substitute it for `venv` below.
+
 Claude Code's `setup-token` flow creates an inference-only OAuth token with a
 one-year lifetime. The guided command displays each profile label and config
 directory, launches the official flow sequentially, accepts the token through
 a hidden prompt, and verifies the scoped Keychain round trip:
 
 ```bash
-python3 scripts/hermes_patch.py setup-tokens \
+~/.hermes/hermes-agent/venv/bin/python scripts/hermes_patch.py setup-tokens \
   --profile YOUR_PROFILE \
   --slot 1
 ```
@@ -197,7 +197,12 @@ CLAUDE_CONFIG_DIR=~/.claude-team venv/bin/python - <<'PY'
 import getpass
 import os
 
-from agent.anthropic_adapter import store_claude_code_setup_token
+from pathlib import Path
+
+if Path("agent/claude_accounts.py").is_file():
+    from agent.claude_accounts import store_claude_code_setup_token
+else:
+    from agent.anthropic_adapter import store_claude_code_setup_token
 
 store_claude_code_setup_token(
     getpass.getpass("Paste setup-token (hidden): "),
@@ -253,7 +258,9 @@ Read-only installer/profile diagnosis:
 python3 scripts/hermes_patch.py doctor --profile YOUR_PROFILE
 ```
 
-Hermes regression suite:
+For v1.1.2 use the [isolated test instructions](docs/TESTING.md#hermes-v112).
+
+Legacy Hermes 0.x regression suite:
 
 ```bash
 cd ~/.hermes/hermes-agent
@@ -313,7 +320,13 @@ Never use `git reset --hard` for this workflow: the Hermes checkout may contain
 unrelated local work. If upstream adds equivalent support, test upstream and
 retire the downstream patch.
 
-## Test result
+## Test results
+
+On v1.1.2, 309 Hermes tests and 13 installer tests passed. A clean checkout
+returned to its original state after install, repeat install and removal.
+Gateway startup was verified. Live Claude inference remains unverified.
+
+### Earlier Hermes versions
 
 The two primary adapter/pool/runtime/MCP groups passed `707` tests on the
 supported base. The credential-hydration group passed `342`; the focused

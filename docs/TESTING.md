@@ -1,5 +1,30 @@
 # Testing
 
+## Hermes v1.1.2
+
+Base `d8778557d325ba4ad5c7da02ec9717c7e7b72e66`. The following 11 files passed
+309 tests on macOS with Python 3.14. Run in an isolated patched checkout
+with the release's test dependencies. Keep its Git metadata outside the
+real Hermes home so the test guard can enforce profile isolation.
+
+```bash
+scripts/run_tests.sh \
+  tests/run_agent/test_claude_code_runtime.py \
+  tests/agent/transports/test_claude_code_session.py \
+  tests/agent/test_claude_accounts.py tests/agent/test_credential_pool.py \
+  tests/gateway/test_kanban_notifier.py \
+  tests/agent/transports/test_hermes_tools_mcp_server.py \
+  tests/agent/test_credential_pool_routing.py tests/gateway/test_session_env.py \
+  tests/agent/test_anthropic_keychain.py tests/agent/test_anthropic_adapter.py \
+  tests/hermes_cli/test_auth_commands.py -q --tb=short
+```
+
+Installer v0.2.0 passed 13 tests (`python3 -m pytest -q tests` in this
+repository). A clean v1.1.2 checkout passed install, status, repeat install
+and removal with no remaining changes. Gateway startup and Telegram
+connectivity were observed. The Claude login was expired, so no successful
+live inference is claimed. Rotation tests used simulated 401/429 failures.
+
 ## Turn-timeout fix
 
 Measured on the production host before changing anything: `134` occurrences of
