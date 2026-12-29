@@ -631,12 +631,21 @@ def _load_setup_token_adapter(checkout: Path):
     if str(checkout) not in sys.path:
         sys.path.insert(0, str(checkout))
     try:
-        from agent.anthropic_adapter import (  # type: ignore
-            read_claude_code_setup_token,
-            store_claude_code_setup_token,
-        )
+        if (checkout / "agent" / "claude_accounts.py").is_file():
+            from agent.claude_accounts import (
+                read_claude_code_setup_token,
+                store_claude_code_setup_token,
+            )
+        else:
+            from agent.anthropic_adapter import (
+                read_claude_code_setup_token,
+                store_claude_code_setup_token,
+            )
     except Exception as exc:
-        raise InstallerError("Cannot load patched Hermes setup-token adapter") from exc
+        raise InstallerError(
+            "Cannot load patched Hermes setup-token adapter. Run setup-tokens "
+            "with the target Hermes virtualenv's Python interpreter."
+        ) from exc
     return read_claude_code_setup_token, store_claude_code_setup_token
 
 

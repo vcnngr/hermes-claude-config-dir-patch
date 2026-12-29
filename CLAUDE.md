@@ -10,6 +10,12 @@ This repository maintains a downstream Hermes patch for:
 
 Supported state (the installer matches the checkout's exact `HEAD`):
 
+- Hermes: `v1.1.2`
+- upstream: `d8778557d325ba4ad5c7da02ec9717c7e7b72e66`
+- patch: `patches/v1.1.2/hermes-claude-config-dir-multipool.patch`
+- SHA-256: `76001de87c26bc5c185fb94216cceadee5e5073b818aed76ba348b4afb47c35a`
+- status: 309 Hermes tests passed; no live Claude inference verified
+
 - Hermes: `v0.20.1 (2026.8.13)`
 - upstream: `3d34b1916dac5bec5bbf9e9c0d3fd19e921728c0`
 - patch: `patches/v0.20.1/hermes-claude-config-dir-multipool.patch`
@@ -28,8 +34,7 @@ Supported state (the installer matches the checkout's exact `HEAD`):
 - SHA-256: `497d641040a2b72a7cdd93b8108012f2aab4c73fafa1b075c3d9c290baf8da9c`
 - status: live-validated; superseded locally by v0.19.0, kept installable
 
-`hermes update` tracks upstream `main`, not the release tag, so after updating
-the checkout must be moved to the manifest commit before installing.
+After an update, verify the exact checkout commit against the manifest before installing.
 
 The patch also preserves durable gateway session identity across the external
 runtime/MCP bridge so Kanban completions wake the exact originating session.

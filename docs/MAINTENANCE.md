@@ -16,7 +16,7 @@ and `CLAUDE.md`.
 Search upstream for native support before carrying the patch forward:
 
 ```bash
-rg -n "claude_config_dir|CLAUDE_CONFIG_DIR|Claude Code-credentials" agent tests website/docs
+git grep -n -E "claude_config_dir|CLAUDE_CONFIG_DIR|Claude Code-credentials" HEAD -- agent tests hermes_cli
 ```
 
 ## 2. Remove old patch if required by updater
@@ -42,17 +42,11 @@ git -C /path/to/hermes-claude-config-dir-patch show \
 cd ~/.hermes/hermes-agent
 git apply --check --reverse /tmp/installed.patch
 git apply --reverse /tmp/installed.patch
-rm -f agent/claude_runtime.py agent/transports/claude_code_session.py \
-      tests/agent/transports/test_claude_code_session.py \
-      tests/run_agent/test_claude_code_runtime.py
+git status --short
 ```
 
-The four removals matter: those files are added by the patch, so reversing the
-diff leaves them behind as untracked residue.
-
-After `hermes update`, move the checkout to the manifest commit. The updater
-tracks upstream `main`, not the release tag, and the installer will refuse the
-base it lands on:
+Reverse application removes files added by the patch. Inspect any remaining
+changes. After an update, verify the exact manifest commit before installing:
 
 ```bash
 cd ~/.hermes/hermes-agent
@@ -86,6 +80,11 @@ Follow `docs/TESTING.md`. Test real credentials on one explicitly authorized
 profile only.
 
 ## 5. Generate versioned patch
+
+For v1.1.2, use the paths from `git apply --numstat` on its published patch.
+Include all six new files with `git add -N` in a disposable checkout, then
+export `git diff --binary HEAD` and check both directions on the pinned base.
+The explicit path list below is for the older 0.x layout.
 
 ```bash
 cd ~/.hermes/hermes-agent

@@ -10,6 +10,7 @@ import pytest
 
 from scripts.hermes_patch import (
     InstallerError,
+    _load_setup_token_adapter,
     _select_setup_rows,
     configured_claude_rows,
     inspect_patch,
@@ -264,6 +265,30 @@ def test_setup_row_selection_is_explicit():
 
 def test_manifest_matches_versioned_patch():
     manifest = json.loads((Path("patches") / "manifest.json").read_text())
-    entry = manifest["patches"][0]
-    patch = Path("patches") / entry["patch"]
-    assert hashlib.sha256(patch.read_bytes()).hexdigest() == entry["sha256"]
+    entries = manifest["patches"]
+    assert {entry["patch"] for entry in entries} == {
+        str(path.relative_to("patches")) for path in Path("patches").glob("v*/*.patch")
+    }
+    assert len({entry["upstream_commit"] for entry in entries}) == len(entries)
+    for entry in entries:
+        patch = Path("patches") / entry["patch"]
+        assert hashlib.sha256(patch.read_bytes()).hexdigest() == entry["sha256"]
+
+
+@pytest.mark.parametrize("module", ["anthropic_adapter", "claude_accounts"])
+def test_setup_token_adapter_layout(tmp_path, monkeypatch, module):
+    import sys
+    from types import ModuleType
+
+    directory = tmp_path / "agent"
+    directory.mkdir()
+    (directory / f"{module}.py").touch()
+    adapter = ModuleType(f"agent.{module}")
+    adapter.read_claude_code_setup_token = object()
+    adapter.store_claude_code_setup_token = object()
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setitem(sys.modules, adapter.__name__, adapter)
+    assert _load_setup_token_adapter(tmp_path) == (
+        adapter.read_claude_code_setup_token,
+        adapter.store_claude_code_setup_token,
+    )
