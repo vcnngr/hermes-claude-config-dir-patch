@@ -497,10 +497,10 @@ index 000000000..cc3fffd8e
 +    return now_ms < (expires_at - 60_000)
 diff --git a/agent/claude_runtime.py b/agent/claude_runtime.py
 new file mode 100644
-index 000000000..c72877eda
+index 000000000..3560b9ccd
 --- /dev/null
 +++ b/agent/claude_runtime.py
-@@ -0,0 +1,554 @@
+@@ -0,0 +1,570 @@
 +"""Claude Code external-agent runtime.
 +
 +This path bypasses Hermes' model/tool loop.  Claude Code receives the complete
@@ -816,8 +816,13 @@ index 000000000..c72877eda
 +    from agent.runtime_cwd import resolve_agent_cwd
 +    from agent.transports.claude_code_session import (
 +        ClaudeCodeSession,
++        TurnStop,
 +        build_turn_prompt,
 +    )
++
++    # Takes the user's stop whenever no session is there to take it: before the
++    # first one and between two accounts. Every session records into it.
++    stop = agent._claude_code_session = TurnStop()
 +
 +    cwd = getattr(agent, "session_cwd", None) or str(resolve_agent_cwd())
 +    permission_mode = os.environ.get(
@@ -892,7 +897,7 @@ index 000000000..c72877eda
 +        # Only decides whether to announce the retry. The status callback and the
 +        # setup below can be slow, so the session itself checks the deadline
 +        # again right before it starts a process.
-+        if attempts and time.monotonic() < deadline:
++        if attempts and stop.at is None and time.monotonic() < deadline:
 +            _on_status("Claude credential rotated; retrying turn")
 +
 +        session = ClaudeCodeSession(
@@ -909,6 +914,7 @@ index 000000000..c72877eda
 +            on_tool_started=_on_tool_started,
 +            on_tool_completed=_on_tool_completed,
 +            on_status=_on_status,
++            stop=stop,
 +        )
 +        agent._claude_code_session = session
 +        try:
@@ -921,13 +927,17 @@ index 000000000..c72877eda
 +        finally:
 +            session.close()
 +            if getattr(agent, "_claude_code_session", None) is session:
-+                agent._claude_code_session = None
++                agent._claude_code_session = stop
 +
 +        if turn.attempted:
 +            attempts += 1
 +        if turn.error is None or turn.interrupted:
 +            break
 +        if turn.status_code not in {401, 429}:
++            break
++        # A refusal is not an answer. Once the user has stopped the turn or its
++        # time is up, neither the account nor the process is replaced.
++        if session.settle(turn, deadline, turn_timeout, at=time.monotonic()):
 +            break
 +        # A retry replays the whole turn in another Claude process. Never do
 +        # that after a native tool started: Bash/Edit/MCP side effects may
@@ -950,6 +960,12 @@ index 000000000..c72877eda
 +        )
 +        if not recovered:
 +            break
++
++    if turn is not None and turn.error is not None and turn.status_code in {401, 429}:
++        # The refusal stands, unless a stop came while it was being handled.
++        session.settle(turn, deadline, turn_timeout)
++    if getattr(agent, "_claude_code_session", None) is stop:
++        agent._claude_code_session = None
 +
 +    if turn is None:
 +        return {
@@ -1282,10 +1298,10 @@ index 8cdde8403..ff142f3c4 100644
      method = getattr(getattr(agent, "_codex_session", None), name, None)
 diff --git a/agent/transports/claude_code_session.py b/agent/transports/claude_code_session.py
 new file mode 100644
-index 000000000..37b601144
+index 000000000..79d977ce2
 --- /dev/null
 +++ b/agent/transports/claude_code_session.py
-@@ -0,0 +1,882 @@
+@@ -0,0 +1,952 @@
 +"""Streaming Claude Code runtime for Hermes.
 +
 +Claude Code owns the agent loop and executes its native tools.  This module
@@ -1697,6 +1713,30 @@ index 000000000..37b601144
 +        super()._put((time.monotonic(), *item))
 +
 +
++class TurnStop:
++    """When the user first asked to stop this turn, or None.
++
++    Every attempt of a turn shares it, so a stop between two accounts is kept.
++    Only a request from outside goes through here: the session ends its own
++    process with ``_terminate``, which must never read as a stop.
++    """
++
++    def __init__(self) -> None:
++        self._lock = threading.Lock()
++        self._at: Optional[float] = None
++
++    def request_interrupt(self) -> None:
++        with self._lock:
++            if self._at is None:
++                self._at = time.monotonic()
++
++    @property
++    def at(self) -> Optional[float]:
++        # Under the lock: a request being stamped right now is waited for.
++        with self._lock:
++            return self._at
++
++
 +class ClaudeCodeSession:
 +    """One active Claude Code subprocess at a time, owned by an AIAgent turn."""
 +
@@ -1717,6 +1757,7 @@ index 000000000..37b601144
 +        on_tool_started: Optional[Callable[[str, dict[str, Any]], None]] = None,
 +        on_tool_completed: Optional[Callable[[str], None]] = None,
 +        on_status: Optional[Callable[[str], None]] = None,
++        stop: Optional[TurnStop] = None,
 +    ) -> None:
 +        self.claude_config_dir = str(Path(claude_config_dir).expanduser().resolve())
 +        self.oauth_token = str(oauth_token or "").strip()
@@ -1734,7 +1775,8 @@ index 000000000..37b601144
 +        self.on_status = on_status
 +        self._active_process: Optional[subprocess.Popen[str]] = None
 +        self._lock = threading.Lock()
-+        self._interrupt_event = threading.Event()
++        self._terminated: Optional[subprocess.Popen[str]] = None
++        self.stop = stop or TurnStop()
 +
 +    def _environment(self) -> dict[str, str]:
 +        env = hermes_subprocess_env(inherit_credentials=True)
@@ -1835,20 +1877,24 @@ index 000000000..37b601144
 +        return args
 +
 +    def request_interrupt(self) -> None:
-+        self._interrupt_event.set()
++        """The user's stop. For the session's own reasons use ``_terminate``."""
++        self.stop.request_interrupt()
++        self._terminate()
++
++    def _terminate(self) -> None:
 +        with self._lock:
 +            proc = self._active_process
-+        if proc is not None and proc.poll() is None:
++            if proc is None or proc is self._terminated:
++                return
++            self._terminated = proc
++        if proc.poll() is None:
 +            try:
 +                proc.terminate()
 +            except Exception:
 +                logger.debug("Claude Code terminate failed", exc_info=True)
 +
 +    def close(self) -> None:
-+        with self._lock:
-+            proc = self._active_process
-+        if proc is not None and proc.poll() is None:
-+            self.request_interrupt()
++        self._terminate()
 +
 +    @staticmethod
 +    def _expire(result: ClaudeTurnResult, reason: str) -> None:
@@ -1857,6 +1903,39 @@ index 000000000..37b601144
 +        result.interrupted = True
 +        result.should_retire = True
 +        result.timed_out = True
++
++    def settle(
++        self,
++        result: ClaudeTurnResult,
++        deadline: float,
++        timeout: float,
++        *,
++        at: Optional[float] = None,
++        answered: bool = False,
++    ) -> bool:
++        """Whether a stop or the ceiling ends the turn here; if so, mark it.
++
++        The only place that weighs one against the other. A stop counts from when
++        it was first asked for: before the deadline the turn is interrupted, from
++        the deadline on it has expired. ``at`` is the instant to hold against the
++        deadline when nobody asked to stop; without it only a stop matters. Once
++        the turn is ``answered`` any stop interrupts it and it cannot expire.
++        """
++        stopped_at = self.stop.at
++        stopped = stopped_at is not None and (answered or stopped_at < deadline)
++        expired = not answered and (
++            stopped_at is not None or (at is not None and at >= deadline)
++        )
++        if not stopped and not expired:
++            return False
++        if result.error is not None and not result.salvaged:
++            result.final_text = ""  # the text of a refusal, which no longer decides
++        if stopped:
++            result.interrupted = True
++            result.error = result.status_code = None
++        else:
++            self._expire(result, f"exceeded its {timeout:g}s ceiling")
++        return True
 +
 +    def run_turn(
 +        self,
@@ -1870,20 +1949,17 @@ index 000000000..37b601144
 +        # attempt of one turn; ``timeout`` is then only the ceiling to report. A
 +        # caller that has just a duration gets it counted from here, not rounded.
 +        hard_deadline = time.monotonic() + float(timeout) if deadline is None else deadline
-+        ceiling_reason = f"exceeded its {timeout:g}s ceiling"
 +        result = ClaudeTurnResult()
 +        projector = ClaudeEventProjector()
 +        stdout_queue = _ArrivalQueue()
 +        stderr_tail: deque[str] = deque(maxlen=_STDERR_TAIL_LINES)
 +        saw_result = False
-+        self._interrupt_event.clear()
 +
 +        try:
 +            # Building these reads files and searches PATH. Do it first, so that
 +            # nothing slow sits between the check and the start.
 +            command, env = self._command(), self._environment()
-+            if time.monotonic() >= hard_deadline:
-+                self._expire(result, ceiling_reason)
++            if self.settle(result, hard_deadline, timeout, at=time.monotonic()):
 +                result.attempted = False
 +                return result
 +            proc = subprocess.Popen(
@@ -1897,8 +1973,9 @@ index 000000000..37b601144
 +                env=env,
 +            )
 +        except Exception as exc:
-+            result.error = f"Claude Code startup failed: {exc}"
-+            result.status_code = 503
++            if not self.settle(result, hard_deadline, timeout):
++                result.error = f"Claude Code startup failed: {exc}"
++                result.status_code = 503
 +            result.should_retire = True
 +            return result
 +
@@ -1930,14 +2007,17 @@ index 000000000..37b601144
 +            assert proc.stdin is not None
 +            # Starting a process takes time too. Once the turn is over the prompt
 +            # is withheld and the loop below ends the attempt.
-+            result.attempted = time.monotonic() < hard_deadline
++            result.attempted = not self.settle(
++                ClaudeTurnResult(), hard_deadline, timeout, at=time.monotonic()
++            )
 +            if result.attempted:
 +                proc.stdin.write(prompt)
 +            proc.stdin.close()
 +        except Exception as exc:
-+            self.request_interrupt()
-+            result.error = f"Claude Code input failed: {exc}"
-+            result.status_code = 500
++            self._terminate()
++            if not self.settle(result, hard_deadline, timeout):
++                result.error = f"Claude Code input failed: {exc}"
++                result.status_code = 500
 +            result.should_retire = True
 +
 +        idle_budget = max(float(idle_timeout), 1.0)
@@ -1946,8 +2026,8 @@ index 000000000..37b601144
 +        idle_strike = False
 +        reached_eof = False
 +        while not reached_eof and result.error is None:
-+            if self._interrupt_event.is_set():
-+                result.interrupted = True
++            if self.settle(result, hard_deadline, timeout, answered=saw_result):
++                self._terminate()
 +                break
 +            now = time.monotonic()
 +            if saw_result:
@@ -1970,7 +2050,7 @@ index 000000000..37b601144
 +                if now >= idle_deadline and now < hard_deadline and stdout_queue.empty():
 +                    if idle_strike:
 +                        self._expire(result, f"went silent for {idle_budget:.0f}s")
-+                        self.request_interrupt()
++                        self._terminate()
 +                        break
 +                    idle_strike = True
 +                else:
@@ -1986,12 +2066,13 @@ index 000000000..37b601144
 +            # The one place where the ceiling is applied to what Claude sends.
 +            # What counts is when the reader got the line, not when this thread
 +            # looks at it: a late line is dropped unread, and one that arrived in
-+            # time stays valid however late it is handled.
-+            if arrived_at >= hard_deadline:
-+                if not saw_result:
-+                    self._expire(result, ceiling_reason)
-+                    self.request_interrupt()
++            # time stays valid however late it is handled. A stop that came while
++            # this thread was waiting wins over a line not handled yet.
++            if not saw_result:
++                if self.settle(result, hard_deadline, timeout, at=arrived_at):
++                    self._terminate()
 +                    break
++            elif arrived_at >= hard_deadline:
 +                # The answer is already in hand: only drain, a late line must
 +                # not replace it.
 +                raw_line = None
@@ -2114,8 +2195,12 @@ index 000000000..37b601144
 +                    self._active_process = None
 +
 +        stderr_text = "\n".join(stderr_tail).strip()
-+        if self._interrupt_event.is_set() and result.error is None:
-+            result.interrupted = True
++        # The output has ended, in time. Only a stop can still change the outcome.
++        if result.interrupted or (
++            result.error is None
++            and self.settle(result, hard_deadline, timeout, answered=saw_result)
++        ):
++            pass
 +        elif return_code != 0 and result.error is None and not result.final_text:
 +            # Gated on delivered text, not on `saw_result`. Past the grace
 +            # period we may have killed a lingering process ourselves, and a
@@ -2166,6 +2251,7 @@ index 000000000..37b601144
 +    "ClaudeCodeSession",
 +    "ClaudeEventProjector",
 +    "ClaudeTurnResult",
++    "TurnStop",
 +    "build_turn_prompt",
 +]
 diff --git a/agent/transports/hermes_tools_mcp_server.py b/agent/transports/hermes_tools_mcp_server.py
@@ -2953,10 +3039,10 @@ index c10cdb89f..15173264a 100644
      # Prevent auto-seeding from Codex CLI tokens on the host
 diff --git a/tests/agent/transports/test_claude_code_session.py b/tests/agent/transports/test_claude_code_session.py
 new file mode 100644
-index 000000000..a3ce0a38f
+index 000000000..04ed7cfdf
 --- /dev/null
 +++ b/tests/agent/transports/test_claude_code_session.py
-@@ -0,0 +1,934 @@
+@@ -0,0 +1,1119 @@
 +from __future__ import annotations
 +
 +import json
@@ -3733,9 +3819,7 @@ index 000000000..a3ce0a38f
 +
 +def test_user_interrupt_is_not_marked_as_a_timeout(monkeypatch, tmp_path):
 +    # A /stop must not be filed as a failed run: the operator ended this turn
-+    # deliberately, and the card it was serving is not broken. The interrupt
-+    # has to arrive *during* the turn — run_turn clears the event on entry, so
-+    # requesting it beforehand would prove nothing.
++    # deliberately, and the card it was serving is not broken.
 +    process = _ScheduledProcess([(0.05, _line({"type": "tool_progress"}))] * 100)
 +    session = _session_over(monkeypatch, tmp_path, process)
 +    threading.Timer(0.3, session.request_interrupt).start()
@@ -3806,13 +3890,15 @@ index 000000000..a3ce0a38f
 +    assert result.attempted is False
 +
 +
-+def _turn_on_a_fake_clock(monkeypatch, tmp_path, script, **callbacks):
++def _turn_on_a_fake_clock(
++    monkeypatch, tmp_path, script, on_session=None, held_by=None, **callbacks
++):
 +    """Run one turn with a 100 s ceiling on a clock that only the test moves.
 +
 +    ``script(clock, reading)`` yields Claude's lines from the reader thread.
 +    ``reading`` is set once the consumer has read the clock and is about to wait
 +    for a line: moving the clock after that is a consumer suspended inside
-+    ``Queue.get``.
++    ``Queue.get``. ``held_by`` keeps it there until that event is set.
 +    """
 +    clock, reading = [0.0], threading.Event()
 +    monkeypatch.setattr(
@@ -3823,6 +3909,8 @@ index 000000000..a3ce0a38f
 +
 +    def get(self, *args, **kwargs):
 +        reading.set()
++        if held_by is not None:
++            assert held_by.wait(10)
 +        return real_get(self, *args, **kwargs)
 +
 +    monkeypatch.setattr(queue.Queue, "get", get)
@@ -3830,6 +3918,8 @@ index 000000000..a3ce0a38f
 +    process.returncode = None  # still running
 +    process.stdout = script(clock, reading)
 +    session = _session_over(monkeypatch, tmp_path, process)
++    if on_session is not None:
++        on_session(session)
 +    for name, callback in callbacks.items():
 +        setattr(session, name, lambda _text, callback=callback: callback(clock))
 +    return session.run_turn(prompt="hello", timeout=100.0), process
@@ -3891,6 +3981,187 @@ index 000000000..a3ce0a38f
 +
 +    assert result.error is None
 +    assert result.final_text == "in time"
++
++
++def _stop_script(events, sessions, reading, clock, queued=None):
++    """Claude's side of a turn: ``("stop", 50)`` is the user's stop at 50 s."""
++    for what, at in events:
++        clock[0] = at
++        if what == "stop":
++            sessions[0].request_interrupt()
++        elif what == "answer":
++            yield _result_line("answer")
++        elif what == "progress":
++            yield _line({"type": "tool_progress", "tool_name": "Bash"})
++        elif what == "read":
++            # Wait until the loop is back at the queue with nothing left to read.
++            reading.clear()
++            assert reading.wait(10)
++    if queued is not None:
++        queued.set()
++
++
++@pytest.mark.parametrize("events,stopped", [
++    ([("stop", 50), ("end", 100)], True),
++    ([("stop", 50), ("answer", 100)], True),
++    ([("stop", 50), ("answer", 60)], True),
++    ([("answer", 50), ("stop", 60)], True),
++    ([("answer", 100), ("stop", 150)], False),
++    ([("answer", 50), ("stop", 150)], False),
++    ([("stop", 100), ("end", 100)], False),
++    ([("stop", 99), ("stop", 150), ("end", 150)], True),
++], ids=["stop-late_end", "stop-late_answer", "stop-answer", "answer-stop",
++        "late_answer-late_stop", "answer-late_stop", "stop_at_the_ceiling", "first_stop_counts"])
++def test_a_stop_counts_from_when_it_was_asked_for(events, stopped, monkeypatch, tmp_path):
++    # The loop sits in a callback while all of it happens, then finds it at once.
++    sessions, queued = [], threading.Event()
++
++    def script(clock, reading):
++        yield _line({"type": "tool_progress", "tool_name": "Bash"})
++        yield from _stop_script(events, sessions, reading, clock, queued)
++
++    result, process = _turn_on_a_fake_clock(
++        monkeypatch, tmp_path, script, on_session=sessions.append,
++        on_status=lambda _clock: queued.wait(10),
++    )
++
++    assert result.interrupted is True
++    assert result.final_text == ""
++    assert process.terminated is True
++    assert result.timed_out is not stopped
++    assert result.error == (None if stopped else "Claude Code turn exceeded its 100s ceiling")
++
++
++@pytest.mark.parametrize("events,stopped", [
++    ([("stop", 50), ("end", 100)], True),
++    ([("stop", 50), ("answer", 100)], True),
++    ([("stop", 50), ("answer", 60)], True),
++    ([("answer", 100), ("stop", 150)], False),
++], ids=["stop-late_end", "stop-late_answer", "stop-answer", "late_answer-late_stop"])
++def test_a_stop_during_the_wait_counts_the_same(events, stopped, monkeypatch, tmp_path):
++    # Same rule with the loop held inside ``Queue.get`` until all of it is over.
++    sessions, queued = [], threading.Event()
++
++    def script(clock, reading):
++        assert reading.wait(10)
++        yield from _stop_script(events, sessions, reading, clock, queued)
++
++    result, _process = _turn_on_a_fake_clock(
++        monkeypatch, tmp_path, script, on_session=sessions.append, held_by=queued
++    )
++
++    assert result.interrupted is True
++    assert result.final_text == ""
++    assert result.timed_out is not stopped
++    assert result.error == (None if stopped else "Claude Code turn exceeded its 100s ceiling")
++
++
++def test_a_late_stop_of_a_silent_turn_is_a_timeout(monkeypatch, tmp_path):
++    sessions, over = [], threading.Event()
++
++    def script(clock, reading):
++        assert reading.wait(10)
++        clock[0] = 150.0
++        sessions[0].request_interrupt()
++        assert over.wait(10)
++        yield from ()
++
++    monkeypatch.setattr(_FakeProcess, "wait", lambda self, timeout=None: (over.set(), -15)[1])
++    result, _process = _turn_on_a_fake_clock(
++        monkeypatch, tmp_path, script, on_session=sessions.append
++    )
++
++    assert result.timed_out is True
++    assert result.error == "Claude Code turn exceeded its 100s ceiling"
++
++
++@pytest.mark.parametrize("at", [60, 150], ids=["in-time", "late"])
++def test_a_stop_after_an_accepted_answer_keeps_its_text(at, monkeypatch, tmp_path):
++    sessions = []
++
++    def script(clock, reading):
++        yield from _stop_script(
++            [("answer", 50), ("read", 50), ("stop", at)], sessions, reading, clock
++        )
++
++    result, _process = _turn_on_a_fake_clock(
++        monkeypatch, tmp_path, script, on_session=sessions.append
++    )
++
++    assert result.final_text == "answer"
++    assert result.interrupted is True
++    assert result.timed_out is False
++    assert result.error is None
++
++
++def _stop_at(session, clock, at):
++    clock[0] = at
++    session.request_interrupt()
++
++
++@pytest.mark.parametrize("at", [50.0, 150.0], ids=["in-time", "late"])
++@pytest.mark.parametrize("where", ["before", "setup", "start", "failed-start", "prompt", "exit"])
++def test_a_stop_is_kept_wherever_it_lands(where, at, monkeypatch, tmp_path):
++    clock, started = [0.0], []
++    process = _FakeProcess([], returncode=1)
++    session = _session_over(monkeypatch, tmp_path, process)
++    monkeypatch.setattr(
++        "agent.transports.claude_code_session.time",
++        SimpleNamespace(monotonic=lambda: clock[0], time=time.time),
++    )
++    real_environment = session._environment
++
++    def environment():
++        if where == "setup":
++            _stop_at(session, clock, at)
++        return real_environment()
++
++    def start(*_args, **_kwargs):
++        started.append(True)
++        if where in {"start", "failed-start"}:
++            _stop_at(session, clock, at)
++        if where == "failed-start":
++            raise OSError("no such file")
++        return process
++
++    def write(value):
++        process.stdin.value += value
++        if where == "prompt":
++            _stop_at(session, clock, at)
++            raise BrokenPipeError("closed")
++
++    def wait(timeout=None):
++        if where == "exit":
++            _stop_at(session, clock, at)
++        return 1
++
++    monkeypatch.setattr(session, "_environment", environment)
++    monkeypatch.setattr("agent.transports.claude_code_session.subprocess.Popen", start)
++    monkeypatch.setattr(process.stdin, "write", write)
++    monkeypatch.setattr(process, "wait", wait)
++    if where == "before":
++        _stop_at(session, clock, at)
++
++    result = session.run_turn(prompt="hello", timeout=100.0, deadline=100.0)
++
++    assert result.interrupted is True
++    assert result.timed_out is (at >= 100.0)
++    assert result.error == ("Claude Code turn exceeded its 100s ceiling" if at >= 100.0 else None)
++    assert bool(started) is (where not in {"before", "setup"})
++    assert process.stdin.value == ("hello" if where in {"prompt", "exit"} else "")
++
++
++def test_the_session_ending_its_own_process_is_not_a_stop(monkeypatch, tmp_path):
++    process = _ScheduledProcess([])
++    session = _session_over(monkeypatch, tmp_path, process)
++
++    result = session.run_turn(prompt="hello", timeout=30.0, idle_timeout=1.0)
++    session._active_process = process
++    session.close()
++
++    assert process.terminated is True
++    assert result.timed_out is True
++    assert session.stop.at is None
 diff --git a/tests/agent/transports/test_hermes_tools_mcp_server.py b/tests/agent/transports/test_hermes_tools_mcp_server.py
 index b6134302d..829f68e9f 100644
 --- a/tests/agent/transports/test_hermes_tools_mcp_server.py
@@ -4429,10 +4700,10 @@ index 000000000..8f7a32494
 +    assert agent._client_kwargs["claude_config_dir"] == str(tmp_path / "two")
 diff --git a/tests/run_agent/test_claude_code_runtime.py b/tests/run_agent/test_claude_code_runtime.py
 new file mode 100644
-index 000000000..d03e64aff
+index 000000000..2e7cb554e
 --- /dev/null
 +++ b/tests/run_agent/test_claude_code_runtime.py
-@@ -0,0 +1,862 @@
+@@ -0,0 +1,980 @@
 +from __future__ import annotations
 +
 +import json
@@ -5295,3 +5566,121 @@ index 000000000..d03e64aff
 +    assert result["api_calls"] == 1
 +    assert result["completed"] is False
 +    assert "startup failed" in result["error"]
++
++
++def _stop_when(agent, text, before=0.0):
++    """The user's stop, through the agent, while a status with ``text`` is shown."""
++    def callback(_kind, message):
++        if text in message:
++            time.sleep(before)
++            agent.interrupt()
++    agent.status_callback = callback
++
++
++@pytest.mark.parametrize("late", [False, True], ids=["in-time", "late"])
++@pytest.mark.parametrize("where", ["exit", "recovery", "no-spare", "announcement"])
++def test_a_stop_between_two_accounts_is_kept(where, late, monkeypatch, tmp_path):
++    agent, starts = _rotating_agent(
++        monkeypatch, tmp_path,
++        _cli_result(0.1, "account refused", 429), _cli_result(0, "too much"),
++    )
++    monkeypatch.setenv("HERMES_CLAUDE_TURN_TIMEOUT", "2" if late else "30")
++    delay = 2.1 if late else 0.0
++    real_recover, real_run_turn = agent._recover_with_credential_pool.side_effect, ClaudeCodeSession.run_turn
++
++    def recover(**kwargs):
++        if where in {"recovery", "no-spare"}:
++            time.sleep(delay)
++            agent.interrupt()
++        return (False, False) if where == "no-spare" else real_recover(**kwargs)
++
++    def run_turn(self, **kwargs):
++        turn = real_run_turn(self, **kwargs)
++        if where == "exit":
++            time.sleep(delay)
++            agent.interrupt()
++        return turn
++
++    agent._recover_with_credential_pool.side_effect = recover
++    monkeypatch.setattr(ClaudeCodeSession, "run_turn", run_turn)
++    if where == "announcement":
++        _stop_when(agent, "credential rotated", before=delay)
++
++    result = agent.run_conversation("hello")
++
++    assert starts[0].exists()
++    assert not starts[1].exists()
++    assert agent._recover_with_credential_pool.called is (where != "exit")
++    assert result["api_calls"] == 1
++    assert result["completed"] is False
++    if late:
++        assert result["failed"] is True
++        assert result["failure_reason"] == "turn_timeout"
++        assert result["error"] == "Claude Code turn exceeded its 2s ceiling"
++    else:
++        assert "failed" not in result
++        assert result["error"] is None
++        assert result["final_response"] == ""
++
++
++def test_a_refusal_handled_past_the_ceiling_does_not_rotate(monkeypatch, tmp_path):
++    agent, starts = _rotating_agent(
++        monkeypatch, tmp_path,
++        _cli_result(0.1, "account refused", 429), _cli_result(0, "too late"),
++    )
++    monkeypatch.setenv("HERMES_CLAUDE_TURN_TIMEOUT", "1")
++    real_run_turn = ClaudeCodeSession.run_turn
++    monkeypatch.setattr(
++        ClaudeCodeSession, "run_turn",
++        lambda self, **kwargs: (real_run_turn(self, **kwargs), time.sleep(1))[0],
++    )
++
++    result = agent.run_conversation("hello")
++
++    agent._recover_with_credential_pool.assert_not_called()
++    assert not starts[1].exists()
++    assert result["failure_reason"] == "turn_timeout"
++
++
++@pytest.mark.parametrize("late", [False, True], ids=["in-time", "late"])
++def test_a_stop_after_a_late_answer_does_not_hide_the_timeout(late, monkeypatch, tmp_path):
++    progress = json.dumps({"type": "tool_progress", "tool_name": "Bash"})
++    agent, _starts = _rotating_agent(
++        monkeypatch, tmp_path,
++        f"printf '%s\\n' '{progress}'\n" + _cli_result(1.2, "too late"),
++    )
++    monkeypatch.setenv("HERMES_CLAUDE_TURN_TIMEOUT", "1")
++    # Either way the loop looks again only once the answer has arrived, late.
++    def callback(_kind, message):
++        if "Bash running" in message:
++            if not late:
++                agent.interrupt()
++            time.sleep(1.8)
++            if late:
++                agent.interrupt()
++    agent.status_callback = callback
++
++    result = agent.run_conversation("hello")
++
++    assert result["completed"] is False
++    assert (result.get("failed"), result.get("failure_reason")) == (
++        (True, "turn_timeout") if late else (None, None)
++    )
++
++
++def test_a_stop_before_the_first_session_is_kept(monkeypatch, tmp_path):
++    from agent.transports import claude_code_session as transport
++
++    agent, starts = _rotating_agent(monkeypatch, tmp_path, _cli_result(0, "too much"))
++    real = transport.build_turn_prompt
++    monkeypatch.setattr(
++        transport, "build_turn_prompt", lambda **kwargs: (agent.interrupt(), real(**kwargs))[1]
++    )
++
++    result = agent.run_conversation("hello")
++
++    assert not starts[0].exists()
++    assert result["api_calls"] == 0
++    assert result["completed"] is False
++    assert result["error"] is None
++    assert agent._claude_code_session is None

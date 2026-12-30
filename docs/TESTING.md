@@ -8,7 +8,7 @@ with the release's test dependencies. Keep its Git metadata outside the
 real Hermes home so the test guard can enforce profile isolation.
 
 That run was on the first v1.1.2 patch. The current patch was run on Linux with
-Python 3.14: the same 11 files gave 314 passed and 31 skipped (macOS Keychain
+Python 3.14: the same 11 files gave 354 passed and 31 skipped (macOS Keychain
 tests, whose code did not change), and the 9 files in the second command gave
 79 passed. The current patch was not run on macOS.
 
@@ -49,6 +49,13 @@ and an end of output that arrive while the read loop is held inside its wait mus
 end as `turn_timeout`. An answer that arrived in time and is read much later must
 succeed, and a late line must not replace it. With the real loop, a late 429 must
 not reach the credential pool or start another account.
+
+The stop rule is tested on the same clock: a stop in time followed by a late end or
+a late answer, a stop and an answer both in time, a late answer followed by a late
+stop, a late stop of a silent turn, a stop after an accepted answer, and a stop
+during the setup, the start, the prompt write and the process exit. With the real
+loop, a stop that lands between two accounts or during the retry status must keep
+the second process from starting.
 
 Installer v0.2.0 passed 13 tests (`python3 -m pytest -q tests` in this
 repository). A clean v1.1.2 checkout passed install, status, repeat install
