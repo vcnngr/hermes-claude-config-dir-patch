@@ -13,8 +13,8 @@ Supported state (the installer matches the checkout's exact `HEAD`):
 - Hermes: `v1.1.2`
 - upstream: `d8778557d325ba4ad5c7da02ec9717c7e7b72e66`
 - patch: `patches/v1.1.2/hermes-claude-config-dir-multipool.patch`
-- SHA-256: `a16e46374d2ba0188dd7acfea5f102f2d27446b752b8349ab47a1dba3c8aaa9e`
-- status: 433 Hermes tests passed on Linux (31 macOS-only skipped); no live Claude inference verified
+- SHA-256: `fbd34a14ce898c6ae6ccb51cfb9b1de3a30106fd381a36871db001376927d5af`
+- status: 438 Hermes tests passed on Linux (31 macOS-only skipped); no live Claude inference verified
 
 - Hermes: `v0.20.1 (2026.8.13)`
 - upstream: `3d34b1916dac5bec5bbf9e9c0d3fd19e921728c0`

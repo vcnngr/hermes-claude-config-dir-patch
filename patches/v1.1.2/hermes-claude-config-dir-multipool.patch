@@ -1298,10 +1298,10 @@ index 8cdde8403..ff142f3c4 100644
      method = getattr(getattr(agent, "_codex_session", None), name, None)
 diff --git a/agent/transports/claude_code_session.py b/agent/transports/claude_code_session.py
 new file mode 100644
-index 000000000..79d977ce2
+index 000000000..4e229b99a
 --- /dev/null
 +++ b/agent/transports/claude_code_session.py
-@@ -0,0 +1,952 @@
+@@ -0,0 +1,972 @@
 +"""Streaming Claude Code runtime for Hermes.
 +
 +Claude Code owns the agent loop and executes its native tools.  This module
@@ -1776,6 +1776,7 @@ index 000000000..79d977ce2
 +        self._active_process: Optional[subprocess.Popen[str]] = None
 +        self._lock = threading.Lock()
 +        self._terminated: Optional[subprocess.Popen[str]] = None
++        self._own_stop = stop is None
 +        self.stop = stop or TurnStop()
 +
 +    def _environment(self) -> dict[str, str]:
@@ -1944,6 +1945,25 @@ index 000000000..79d977ce2
 +        timeout: float = _DEFAULT_TURN_TIMEOUT,
 +        idle_timeout: float = _DEFAULT_IDLE_TIMEOUT,
 +        deadline: Optional[float] = None,
++    ) -> ClaudeTurnResult:
++        try:
++            return self._run_turn(
++                prompt=prompt, timeout=timeout, idle_timeout=idle_timeout, deadline=deadline
++            )
++        finally:
++            # A stop of our own lasts for one call, so a reused session is not
++            # stopped twice. Replaced here and not on entry: one asked for before
++            # the call must still count. A shared stop belongs to the runtime.
++            if self._own_stop:
++                self.stop = TurnStop()
++
++    def _run_turn(
++        self,
++        *,
++        prompt: str,
++        timeout: float,
++        idle_timeout: float,
++        deadline: Optional[float],
 +    ) -> ClaudeTurnResult:
 +        # ``deadline`` is an absolute ``time.monotonic()`` instant shared by every
 +        # attempt of one turn; ``timeout`` is then only the ceiling to report. A
@@ -3039,10 +3059,10 @@ index c10cdb89f..15173264a 100644
      # Prevent auto-seeding from Codex CLI tokens on the host
 diff --git a/tests/agent/transports/test_claude_code_session.py b/tests/agent/transports/test_claude_code_session.py
 new file mode 100644
-index 000000000..04ed7cfdf
+index 000000000..42204720e
 --- /dev/null
 +++ b/tests/agent/transports/test_claude_code_session.py
-@@ -0,0 +1,1119 @@
+@@ -0,0 +1,1204 @@
 +from __future__ import annotations
 +
 +import json
@@ -3059,6 +3079,7 @@ index 000000000..04ed7cfdf
 +from agent.transports.claude_code_session import (
 +    ClaudeCodeSession,
 +    ClaudeEventProjector,
++    TurnStop,
 +    _reset_at_from_text,
 +    build_turn_prompt,
 +)
@@ -4154,6 +4175,7 @@ index 000000000..04ed7cfdf
 +def test_the_session_ending_its_own_process_is_not_a_stop(monkeypatch, tmp_path):
 +    process = _ScheduledProcess([])
 +    session = _session_over(monkeypatch, tmp_path, process)
++    stop = session.stop
 +
 +    result = session.run_turn(prompt="hello", timeout=30.0, idle_timeout=1.0)
 +    session._active_process = process
@@ -4161,7 +4183,90 @@ index 000000000..04ed7cfdf
 +
 +    assert process.terminated is True
 +    assert result.timed_out is True
-+    assert session.stop.at is None
++    assert stop.at is None and session.stop.at is None
++
++
++def _reused_session(monkeypatch, tmp_path, *processes, stop=None):
++    """One session whose calls get ``processes`` in turn."""
++    session = _session_over(monkeypatch, tmp_path, None)
++    if stop is not None:
++        session = ClaudeCodeSession(
++            claude_config_dir=session.claude_config_dir, cwd=str(tmp_path),
++            model="claude-test", stop=stop,
++        )
++    waiting = list(processes)
++    monkeypatch.setattr(
++        "agent.transports.claude_code_session.subprocess.Popen",
++        lambda *_args, **_kwargs: waiting.pop(0),
++    )
++    return session, waiting
++
++
++def _working():
++    return _FakeProcess([_line({"type": "tool_progress", "tool_name": "Bash"})])
++
++
++def _answering():
++    return _FakeProcess([_result_line("ok")])
++
++
++def test_a_stop_does_not_reach_the_next_turn_of_the_same_session(monkeypatch, tmp_path):
++    session, _waiting = _reused_session(monkeypatch, tmp_path, _working(), _answering())
++    session.on_status = lambda _text: session.request_interrupt()
++
++    first = session.run_turn(prompt="one", timeout=30.0)
++    second = session.run_turn(prompt="two", timeout=30.0)
++
++    assert first.interrupted is True and first.error is None
++    assert second.interrupted is False and second.final_text == "ok"
++
++
++@pytest.mark.parametrize("between", [False, True], ids=["before-the-first", "between-two"])
++def test_a_stop_asked_for_ahead_of_a_turn_ends_that_one_only(between, monkeypatch, tmp_path):
++    session, waiting = _reused_session(monkeypatch, tmp_path, _answering(), _answering())
++    if between:
++        assert session.run_turn(prompt="zero", timeout=30.0).final_text == "ok"
++    left = len(waiting)
++    session.request_interrupt()
++
++    stopped = session.run_turn(prompt="one", timeout=30.0)
++    assert stopped.interrupted is True and stopped.attempted is False
++    assert len(waiting) == left
++
++    after = session.run_turn(prompt="two", timeout=30.0)
++    assert after.interrupted is False and after.final_text == "ok"
++
++
++def test_a_shared_stop_outlives_the_attempt_it_ended(monkeypatch, tmp_path):
++    shared = TurnStop()
++    session, waiting = _reused_session(
++        monkeypatch, tmp_path, _working(), _answering(), stop=shared
++    )
++    session.on_status = lambda _text: session.request_interrupt()
++
++    assert session.run_turn(prompt="one", timeout=30.0).interrupted is True
++    asked_at = shared.at
++    second = session.run_turn(prompt="one", timeout=30.0)
++
++    assert asked_at is not None
++    assert session.stop is shared and shared.at == asked_at
++    assert second.interrupted is True and second.attempted is False
++    assert len(waiting) == 1
++
++
++def test_a_stop_is_spent_even_when_the_turn_raises(monkeypatch, tmp_path):
++    session, _waiting = _reused_session(monkeypatch, tmp_path, _working(), _answering())
++
++    def broken(_text):
++        session.request_interrupt()
++        raise RuntimeError("callback failed")
++
++    session.on_status = broken
++    with pytest.raises(RuntimeError, match="callback failed"):
++        session.run_turn(prompt="one", timeout=30.0)
++    second = session.run_turn(prompt="two", timeout=30.0)
++
++    assert second.interrupted is False and second.final_text == "ok"
 diff --git a/tests/agent/transports/test_hermes_tools_mcp_server.py b/tests/agent/transports/test_hermes_tools_mcp_server.py
 index b6134302d..829f68e9f 100644
 --- a/tests/agent/transports/test_hermes_tools_mcp_server.py

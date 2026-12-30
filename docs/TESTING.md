@@ -8,7 +8,7 @@ with the release's test dependencies. Keep its Git metadata outside the
 real Hermes home so the test guard can enforce profile isolation.
 
 That run was on the first v1.1.2 patch. The current patch was run on Linux with
-Python 3.14: the same 11 files gave 354 passed and 31 skipped (macOS Keychain
+Python 3.14: the same 11 files gave 359 passed and 31 skipped (macOS Keychain
 tests, whose code did not change), and the 9 files in the second command gave
 79 passed. The current patch was not run on macOS.
 
@@ -55,7 +55,8 @@ a late answer, a stop and an answer both in time, a late answer followed by a la
 stop, a late stop of a silent turn, a stop after an accepted answer, and a stop
 during the setup, the start, the prompt write and the process exit. With the real
 loop, a stop that lands between two accounts or during the retry status must keep
-the second process from starting.
+the second process from starting. A session used for two turns must not carry the
+stop of the first into the second, while a stop shared by the runtime must stay.
 
 Installer v0.2.0 passed 13 tests (`python3 -m pytest -q tests` in this
 repository). A clean v1.1.2 checkout passed install, status, repeat install

@@ -7,7 +7,7 @@ Supported bases:
 
 | Hermes | Upstream commit | Patch status |
 |---|---|---|
-| `v1.1.2` | `d8778557` | 433 tests passed on Linux; live Claude inference unverified |
+| `v1.1.2` | `d8778557` | 438 tests passed on Linux; live Claude inference unverified |
 | `v0.20.1 (2026.8.13)` | `3d34b191` | Tested, no live turn served yet |
 | `v0.19.0 (2026.7.20)` | `3ef6bbd2` | Tested, live-validated |
 | `v0.18.2 (2026.7.7.2)` | `226e8de8` | Tested, live-validated |
@@ -157,7 +157,7 @@ Patch SHA-256, per base:
 v0.18.2  497d641040a2b72a7cdd93b8108012f2aab4c73fafa1b075c3d9c290baf8da9c
 v0.19.0  3bf6a0ee3df30b95c4c744bd9d831ba4b862fccbeff3d9e68b25666d9572d1dd
 v0.20.1  1050ea650bc002cb00cb87e8c0a3fe32751b479e51800022180e2885a5d6bf35
-v1.1.2   a16e46374d2ba0188dd7acfea5f102f2d27446b752b8349ab47a1dba3c8aaa9e
+v1.1.2   fbd34a14ce898c6ae6ccb51cfb9b1de3a30106fd381a36871db001376927d5af
 ```
 
 ## Configure one Hermes profile
@@ -359,7 +359,7 @@ retire the downstream patch.
 
 ## Test results
 
-On v1.1.2, 433 Hermes tests passed on Linux, with 31 macOS-only tests skipped,
+On v1.1.2, 438 Hermes tests passed on Linux, with 31 macOS-only tests skipped,
 and 13 installer tests passed. A clean checkout
 returned to its original state after install, repeat install and removal.
 Gateway startup was verified. Live Claude inference remains unverified.

@@ -66,6 +66,10 @@ Rules specific to this port:
     holds when an in-time answer was still waiting to be read;
   - after an answer has been accepted, a stop at any time marks the turn
     interrupted, not failed, and the text of the answer is kept.
+- The runtime's shared `TurnStop` is never replaced or cleared. A session built
+  without one uses its own, which lasts for one call of `run_turn` and is replaced
+  when that call returns or raises. A stop asked for between two calls, or before
+  the first, ends the next call and is then spent.
 - `ClaudeCodeSession.settle` is the one function that weighs a stop against the
   deadline. It is called before a start, when a start or the prompt write fails,
   before the prompt is written, before and after each wait on the queue, when the
