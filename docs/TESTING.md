@@ -7,6 +7,11 @@ Base `d8778557d325ba4ad5c7da02ec9717c7e7b72e66`. The following 11 files passed
 with the release's test dependencies. Keep its Git metadata outside the
 real Hermes home so the test guard can enforce profile isolation.
 
+That run was on the first v1.1.2 patch. The current patch was run on Linux with
+Python 3.14: the same 11 files gave 295 passed and 31 skipped (macOS Keychain
+tests, whose code did not change), and the 9 files in the second command gave
+79 passed. macOS was not run again.
+
 ```bash
 scripts/run_tests.sh \
   tests/run_agent/test_claude_code_runtime.py \
@@ -17,7 +22,20 @@ scripts/run_tests.sh \
   tests/agent/test_credential_pool_routing.py tests/gateway/test_session_env.py \
   tests/agent/test_anthropic_keychain.py tests/agent/test_anthropic_adapter.py \
   tests/hermes_cli/test_auth_commands.py -q --tb=short
+
+scripts/run_tests.sh \
+  tests/gateway/test_worker_credential_pool.py \
+  tests/gateway/test_live_sessions_cross_thread.py \
+  tests/gateway/test_managed_worker_route_key.py \
+  tests/gateway/test_managed_worker_schedule_outcome.py \
+  tests/gateway/test_authority_turn_error_surface.py \
+  tests/gateway/test_plugin_keyless_inject.py \
+  tests/gateway/test_plugin_message_injection.py \
+  tests/gateway/test_local_post_delivery.py \
+  tests/gateway/test_local_session_recovery.py -q --tb=short
 ```
+
+Each fix made after the first v1.1.2 patch has a test that fails without it.
 
 Installer v0.2.0 passed 13 tests (`python3 -m pytest -q tests` in this
 repository). A clean v1.1.2 checkout passed install, status, repeat install

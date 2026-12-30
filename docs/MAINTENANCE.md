@@ -82,7 +82,7 @@ profile only.
 ## 5. Generate versioned patch
 
 For v1.1.2, use the paths from `git apply --numstat` on its published patch.
-Include all six new files with `git add -N` in a disposable checkout, then
+Include all eight new files with `git add -N` in a disposable checkout, then
 export `git diff --binary HEAD` and check both directions on the pinned base.
 The explicit path list below is for the older 0.x layout.
 
