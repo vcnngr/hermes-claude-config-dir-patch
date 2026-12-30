@@ -44,10 +44,32 @@ Rules specific to this port:
   itself cannot be interrupted: if the time runs out during `Popen` the process
   exists, but it is not given the prompt and is terminated. A caller that passes
   only `timeout` gets that duration counted from its own call.
+- What Claude sends is judged by its arrival. The stdout reader stamps each line
+  with `time.monotonic()` as it queues it, and the read loop compares that stamp
+  with the deadline in one place, before it parses the line:
+  - an answer, a 401/429 or the end of the output that arrives at or past the
+    deadline is dropped unread. The turn ends as `turn_timeout`, its process is
+    terminated and the account is not rotated;
+  - a line that arrived in time stays valid even if the loop gets to it after the
+    deadline. An in-time 401/429 still marks its account, but the check before
+    `Popen` keeps the next attempt from starting;
+  - once an in-time answer is in hand the stream is drained as before. Lines that
+    arrive past the deadline are drained too, but they do not change the answer.
+- "Arrival" is when the reader thread gets the complete line. On a stalled host
+  that can be later than when Claude wrote it, so an answer written just before
+  the deadline can count as late, never the other way round.
+- Outside that rule: stderr lines carry no stamp, and the exit code is read after
+  the output ends. They can only turn an attempt without an answer into an error,
+  and a 401/429 found there passes the same check before the next attempt. An
+  operator `/stop` seen before the expiry is reported as a stop. The silence
+  budget is measured by the read loop, not by arrival.
+- `api_calls` leaves out attempts whose prompt was withheld because the time was
+  up. A start that fails for another reason, such as a missing executable, counts
+  as one, as before.
 - Not bounded by the deadline: up to 30 s of stream draining and 10 s of process
-  shutdown after an attempt ends, writing the prompt to a process that never
-  reads it, and a callback that blocks. The time they take counts, but they are
-  not cut short.
+  shutdown after an attempt ends, handling the lines that arrived in time,
+  writing the prompt to a process that never reads it, and a callback that
+  blocks. The time they take counts, but they are not cut short.
 - `timed_out` separates a deadline from an operator `/stop`, which also sets
   `interrupted`. Only the deadline sets `failed` and
   `failure_reason: turn_timeout`.
@@ -141,7 +163,8 @@ caller's.
 
 Once the terminal `result` arrives, both deadlines stop applying and the stream
 is drained for `_POST_RESULT_GRACE` so nothing that follows is lost and the
-process can close its own pipe. A nonzero exit is likewise ignored after
+process can close its own pipe. On v1.1.2 a line that arrives past the ceiling is
+drained without being used. A nonzero exit is likewise ignored after
 `saw_result`, since past the grace period the kill was ours. The rule is that a
 delivered answer is never retracted — the defect upstream fixed for the sibling
 runtime in #58432. Breaking out of the loop at `result` instead would be

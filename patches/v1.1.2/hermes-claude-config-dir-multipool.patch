@@ -1282,10 +1282,10 @@ index 8cdde8403..ff142f3c4 100644
      method = getattr(getattr(agent, "_codex_session", None), name, None)
 diff --git a/agent/transports/claude_code_session.py b/agent/transports/claude_code_session.py
 new file mode 100644
-index 000000000..2890ade37
+index 000000000..37b601144
 --- /dev/null
 +++ b/agent/transports/claude_code_session.py
-@@ -0,0 +1,861 @@
+@@ -0,0 +1,882 @@
 +"""Streaming Claude Code runtime for Hermes.
 +
 +Claude Code owns the agent loop and executes its native tools.  This module
@@ -1685,6 +1685,18 @@ index 000000000..2890ade37
 +        return [], 0
 +
 +
++class _ArrivalQueue(queue.Queue):
++    """Stamps each item with its arrival time, in the thread that puts it.
++
++    ``_put`` runs under the queue's own lock, so an item is never stamped and
++    not yet visible: a ``get`` that starts at the deadline and finds nothing
++    proves that nothing arrived in time.
++    """
++
++    def _put(self, item):
++        super()._put((time.monotonic(), *item))
++
++
 +class ClaudeCodeSession:
 +    """One active Claude Code subprocess at a time, owned by an AIAgent turn."""
 +
@@ -1858,10 +1870,10 @@ index 000000000..2890ade37
 +        # attempt of one turn; ``timeout`` is then only the ceiling to report. A
 +        # caller that has just a duration gets it counted from here, not rounded.
 +        hard_deadline = time.monotonic() + float(timeout) if deadline is None else deadline
-+        ceiling_reason = f"exceeded its {timeout:.0f}s ceiling"
++        ceiling_reason = f"exceeded its {timeout:g}s ceiling"
 +        result = ClaudeTurnResult()
 +        projector = ClaudeEventProjector()
-+        stdout_queue: queue.Queue[tuple[str, Optional[str]]] = queue.Queue()
++        stdout_queue = _ArrivalQueue()
 +        stderr_tail: deque[str] = deque(maxlen=_STDERR_TAIL_LINES)
 +        saw_result = False
 +        self._interrupt_event.clear()
@@ -1948,33 +1960,42 @@ index 000000000..2890ade37
 +                elif now >= grace_deadline:
 +                    break
 +            else:
-+                expiry = None
 +                # Pending input is proof of life that simply has not been
 +                # dequeued yet — a stalled consumer must not be read as a
 +                # silent producer. `empty()` alone is a racy predicate: the
 +                # reader can enqueue just after it returns True. Require two
 +                # consecutive observations, so the poll below gets a chance to
 +                # see anything that landed in between and refresh the budget.
-+                if now >= idle_deadline and stdout_queue.empty():
++                # At the ceiling the check below decides, not this one.
++                if now >= idle_deadline and now < hard_deadline and stdout_queue.empty():
 +                    if idle_strike:
-+                        expiry = f"went silent for {idle_budget:.0f}s"
++                        self._expire(result, f"went silent for {idle_budget:.0f}s")
++                        self.request_interrupt()
++                        break
 +                    idle_strike = True
 +                else:
 +                    idle_strike = False
-+                if now >= hard_deadline:
-+                    expiry = ceiling_reason
-+                if expiry is not None:
-+                    self._expire(result, expiry)
++            try:
++                # Wake at the ceiling itself instead of finishing the poll.
++                poll = 0.25 if saw_result else min(0.25, max(hard_deadline - now, 0))
++                arrived_at, item_type, raw_line = stdout_queue.get(timeout=poll)
++            except queue.Empty:
++                # The reader always ends with "eof", so there is no other way
++                # out to look for here.
++                arrived_at, item_type, raw_line = now, None, None
++            # The one place where the ceiling is applied to what Claude sends.
++            # What counts is when the reader got the line, not when this thread
++            # looks at it: a late line is dropped unread, and one that arrived in
++            # time stays valid however late it is handled.
++            if arrived_at >= hard_deadline:
++                if not saw_result:
++                    self._expire(result, ceiling_reason)
 +                    self.request_interrupt()
 +                    break
-+            try:
-+                # Wake at the ceiling itself, so a late answer is not accepted
-+                # just because it landed inside the last poll.
-+                poll = 0.25 if saw_result else min(0.25, hard_deadline - now)
-+                item_type, raw_line = stdout_queue.get(timeout=poll)
-+            except queue.Empty:
-+                if proc.poll() is not None and not stdout_thread.is_alive():
-+                    reached_eof = True
++                # The answer is already in hand: only drain, a late line must
++                # not replace it.
++                raw_line = None
++            if item_type is None:
 +                continue
 +            # Any byte from Claude is proof of life: token deltas, tool starts,
 +            # tool_progress heartbeats. Refresh the silence budget, never the
@@ -2932,18 +2953,22 @@ index c10cdb89f..15173264a 100644
      # Prevent auto-seeding from Codex CLI tokens on the host
 diff --git a/tests/agent/transports/test_claude_code_session.py b/tests/agent/transports/test_claude_code_session.py
 new file mode 100644
-index 000000000..b3a59b95c
+index 000000000..a3ce0a38f
 --- /dev/null
 +++ b/tests/agent/transports/test_claude_code_session.py
-@@ -0,0 +1,842 @@
+@@ -0,0 +1,934 @@
 +from __future__ import annotations
 +
 +import json
++import queue
 +import threading
 +import subprocess
 +import time
 +from datetime import datetime
++from types import SimpleNamespace
 +from zoneinfo import ZoneInfo
++
++import pytest
 +
 +from agent.transports.claude_code_session import (
 +    ClaudeCodeSession,
@@ -3744,6 +3769,7 @@ index 000000000..b3a59b95c
 +
 +    assert result.timed_out is True
 +    assert result.final_text == ""
++    assert result.error == "Claude Code turn exceeded its 0.3s ceiling"
 +
 +
 +def test_the_deadline_is_absolute_and_the_ceiling_only_reported(monkeypatch, tmp_path):
@@ -3778,6 +3804,93 @@ index 000000000..b3a59b95c
 +    assert process.terminated is True
 +    assert result.timed_out is True
 +    assert result.attempted is False
++
++
++def _turn_on_a_fake_clock(monkeypatch, tmp_path, script, **callbacks):
++    """Run one turn with a 100 s ceiling on a clock that only the test moves.
++
++    ``script(clock, reading)`` yields Claude's lines from the reader thread.
++    ``reading`` is set once the consumer has read the clock and is about to wait
++    for a line: moving the clock after that is a consumer suspended inside
++    ``Queue.get``.
++    """
++    clock, reading = [0.0], threading.Event()
++    monkeypatch.setattr(
++        "agent.transports.claude_code_session.time",
++        SimpleNamespace(monotonic=lambda: clock[0], time=time.time),
++    )
++    real_get = queue.Queue.get
++
++    def get(self, *args, **kwargs):
++        reading.set()
++        return real_get(self, *args, **kwargs)
++
++    monkeypatch.setattr(queue.Queue, "get", get)
++    process = _FakeProcess([])
++    process.returncode = None  # still running
++    process.stdout = script(clock, reading)
++    session = _session_over(monkeypatch, tmp_path, process)
++    for name, callback in callbacks.items():
++        setattr(session, name, lambda _text, callback=callback: callback(clock))
++    return session.run_turn(prompt="hello", timeout=100.0), process
++
++
++def _result_line(text, **extra):
++    return _line({"type": "result", "subtype": "success", "result": text, **extra})
++
++
++@pytest.mark.parametrize("late", [
++    _result_line("late"),
++    _result_line("late", is_error=True, api_error_status=429),
++    None,  # the end of the output
++], ids=["answer", "429", "eof"])
++def test_what_arrives_past_the_ceiling_is_dropped_unread(late, monkeypatch, tmp_path):
++    def script(clock, reading):
++        assert reading.wait(10)
++        clock[0] = 100.0
++        if late is not None:
++            yield late
++
++    result, process = _turn_on_a_fake_clock(monkeypatch, tmp_path, script)
++
++    assert result.timed_out is True
++    assert result.status_code == 504
++    assert result.error == "Claude Code turn exceeded its 100s ceiling"
++    assert result.final_text == ""
++    assert process.terminated is True
++
++
++def test_an_answer_that_arrived_in_time_is_valid_however_late_it_is_read(monkeypatch, tmp_path):
++    queued = threading.Event()
++
++    def script(clock, reading):
++        yield _line({"type": "tool_progress", "tool_name": "Bash"})
++        yield _result_line("in time")
++        queued.set()
++
++    def slow_status(clock):
++        assert queued.wait(10)
++        clock[0] = 500.0
++
++    result, _process = _turn_on_a_fake_clock(
++        monkeypatch, tmp_path, script, on_status=slow_status
++    )
++
++    assert result.error is None
++    assert result.timed_out is False
++    assert result.final_text == "in time"
++
++
++def test_a_late_line_does_not_replace_an_answer_already_in_hand(monkeypatch, tmp_path):
++    def script(clock, reading):
++        yield _result_line("in time")
++        clock[0] = 100.0
++        yield _result_line("late", is_error=True, api_error_status=429)
++
++    result, _process = _turn_on_a_fake_clock(monkeypatch, tmp_path, script)
++
++    assert result.error is None
++    assert result.final_text == "in time"
 diff --git a/tests/agent/transports/test_hermes_tools_mcp_server.py b/tests/agent/transports/test_hermes_tools_mcp_server.py
 index b6134302d..829f68e9f 100644
 --- a/tests/agent/transports/test_hermes_tools_mcp_server.py
@@ -4316,13 +4429,15 @@ index 000000000..8f7a32494
 +    assert agent._client_kwargs["claude_config_dir"] == str(tmp_path / "two")
 diff --git a/tests/run_agent/test_claude_code_runtime.py b/tests/run_agent/test_claude_code_runtime.py
 new file mode 100644
-index 000000000..5af179811
+index 000000000..d03e64aff
 --- /dev/null
 +++ b/tests/run_agent/test_claude_code_runtime.py
-@@ -0,0 +1,811 @@
+@@ -0,0 +1,862 @@
 +from __future__ import annotations
 +
 +import json
++import queue
++import threading
 +import time
 +from pathlib import Path
 +from types import SimpleNamespace
@@ -5131,3 +5246,52 @@ index 000000000..5af179811
 +    # The absolute instant travels, never a remainder that goes stale on the way.
 +    assert seen[0] == seen[1]
 +    assert seen[0][:2] == (100.0, 50.0)
++
++
++def test_a_429_that_arrives_late_does_not_rotate_the_account(monkeypatch, tmp_path):
++    # The loop is held inside its wait until the late line is there, as a busy
++    # host can do. The line must not be read, let alone acted upon.
++    agent, starts = _rotating_agent(
++        monkeypatch, tmp_path,
++        _cli_result(1.2, "account refused", 429), _cli_result(0, "too late"),
++    )
++    monkeypatch.setenv("HERMES_CLAUDE_TURN_TIMEOUT", "1")
++    real_run_turn, real_get, held = ClaudeCodeSession.run_turn, queue.Queue.get, []
++
++    def held_get(self, *args, **kwargs):
++        if threading.current_thread() in held:
++            held.clear()
++            limit = time.monotonic() + 20
++            while not self.qsize() and time.monotonic() < limit:
++                time.sleep(0.01)
++        return real_get(self, *args, **kwargs)
++
++    def run_turn(self, **kwargs):
++        held.append(threading.current_thread())
++        return real_run_turn(self, **kwargs)
++
++    monkeypatch.setattr(queue.Queue, "get", held_get)
++    monkeypatch.setattr(ClaudeCodeSession, "run_turn", run_turn)
++
++    result = agent.run_conversation("hello")
++
++    agent._recover_with_credential_pool.assert_not_called()
++    assert not starts[1].exists()
++    assert result["api_calls"] == 1
++    assert result["failed"] is True
++    assert result["failure_reason"] == "turn_timeout"
++    assert result["error"] == "Claude Code turn exceeded its 1s ceiling"
++
++
++def test_a_missing_executable_still_counts_as_one_call(monkeypatch, tmp_path):
++    # Only an attempt withheld because the time was up is left out of the count.
++    agent, _starts = _rotating_agent(monkeypatch, tmp_path, "")
++    monkeypatch.setattr(
++        "agent.transports.claude_code_session.shutil.which", lambda _: None
++    )
++
++    result = agent.run_conversation("hello")
++
++    assert result["api_calls"] == 1
++    assert result["completed"] is False
++    assert "startup failed" in result["error"]

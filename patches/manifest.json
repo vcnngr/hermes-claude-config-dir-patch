@@ -23,7 +23,7 @@
       "hermes_version": "v1.1.2",
       "upstream_commit": "d8778557d325ba4ad5c7da02ec9717c7e7b72e66",
       "patch": "v1.1.2/hermes-claude-config-dir-multipool.patch",
-      "sha256": "db6331e5ae4f6548a8f5c39ec6f616dc897ceed1cad0087c84f5e630cae7f2f2"
+      "sha256": "6a2e31f97cd8ad0a4fe003a498710c3b509acbd7757291eecadec21ea5268e5f"
     }
   ]
 }

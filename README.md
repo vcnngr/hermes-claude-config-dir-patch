@@ -7,7 +7,7 @@ Supported bases:
 
 | Hermes | Upstream commit | Patch status |
 |---|---|---|
-| `v1.1.2` | `d8778557` | 386 tests passed on Linux; live Claude inference unverified |
+| `v1.1.2` | `d8778557` | 393 tests passed on Linux; live Claude inference unverified |
 | `v0.20.1 (2026.8.13)` | `3d34b191` | Tested, no live turn served yet |
 | `v0.19.0 (2026.7.20)` | `3ef6bbd2` | Tested, live-validated |
 | `v0.18.2 (2026.7.7.2)` | `226e8de8` | Tested, live-validated |
@@ -80,8 +80,10 @@ a shallow clone, and the count it returns is meaningless.
   never exceeds the ceiling. An expired deadline is reported as a failed run
   with `failure_reason: turn_timeout`; an operator `/stop` is not. The ceiling
   covers the whole turn: rotating to another account does not restart it, and no
-  process starts if the time is already up when it is about to. Process
-  shutdown can still take longer; see `docs/IMPLEMENTATION.md`.
+  process starts if the time is already up when it is about to. An answer counts
+  if its line reached Hermes before the ceiling, even when it is handled later;
+  one that arrives after it is dropped. Process shutdown can still take longer;
+  see `docs/IMPLEMENTATION.md`.
 - On v1.1.2 Kanban workers carry the profile's credential pool and their card
   ownership into the Claude Code bridge, so they keep the right account
   directory, rotate on 401/429, and can complete or block their own card.
@@ -96,7 +98,8 @@ a shallow clone, and the count it returns is meaningless.
   reported as failed and partial — this is salvage, not success.
 - A delivered answer is never retracted. Once the terminal `result` arrives the
   deadlines stop applying, and the stream is drained for a short grace period
-  so nothing that follows is lost. A nonzero exit after that point does not
+  so nothing that follows is lost (on v1.1.2, lines that arrive past the ceiling
+  are drained but not used). A nonzero exit after that point does not
   become an error either, since past the grace period the process was killed by
   us. Previously a finished turn whose process was slow to exit could still be
   reported as a failure, discarding an answer already in hand.
@@ -152,7 +155,7 @@ Patch SHA-256, per base:
 v0.18.2  497d641040a2b72a7cdd93b8108012f2aab4c73fafa1b075c3d9c290baf8da9c
 v0.19.0  3bf6a0ee3df30b95c4c744bd9d831ba4b862fccbeff3d9e68b25666d9572d1dd
 v0.20.1  1050ea650bc002cb00cb87e8c0a3fe32751b479e51800022180e2885a5d6bf35
-v1.1.2   db6331e5ae4f6548a8f5c39ec6f616dc897ceed1cad0087c84f5e630cae7f2f2
+v1.1.2   6a2e31f97cd8ad0a4fe003a498710c3b509acbd7757291eecadec21ea5268e5f
 ```
 
 ## Configure one Hermes profile
@@ -354,7 +357,7 @@ retire the downstream patch.
 
 ## Test results
 
-On v1.1.2, 386 Hermes tests passed on Linux, with 31 macOS-only tests skipped,
+On v1.1.2, 393 Hermes tests passed on Linux, with 31 macOS-only tests skipped,
 and 13 installer tests passed. A clean checkout
 returned to its original state after install, repeat install and removal.
 Gateway startup was verified. Live Claude inference remains unverified.
