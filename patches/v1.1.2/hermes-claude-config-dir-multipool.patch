@@ -497,10 +497,10 @@ index 000000000..cc3fffd8e
 +    return now_ms < (expires_at - 60_000)
 diff --git a/agent/claude_runtime.py b/agent/claude_runtime.py
 new file mode 100644
-index 000000000..a1298ee87
+index 000000000..6a01dcb5d
 --- /dev/null
 +++ b/agent/claude_runtime.py
-@@ -0,0 +1,546 @@
+@@ -0,0 +1,565 @@
 +"""Claude Code external-agent runtime.
 +
 +This path bypasses Hermes' model/tool loop.  Claude Code receives the complete
@@ -513,6 +513,7 @@ index 000000000..a1298ee87
 +import logging
 +import os
 +import platform
++import time
 +from typing import Any, Dict, List, Optional, Tuple
 +
 +
@@ -815,6 +816,7 @@ index 000000000..a1298ee87
 +    from agent.runtime_cwd import resolve_agent_cwd
 +    from agent.transports.claude_code_session import (
 +        ClaudeCodeSession,
++        ClaudeTurnResult,
 +        build_turn_prompt,
 +    )
 +
@@ -876,10 +878,12 @@ index 000000000..a1298ee87
 +    attempts = 0
 +    turn = None
 +    tried_dirs: set[str] = set()
-+    # Resolved once per turn, not per attempt: a credential rotation replays
-+    # the same turn, and re-reading the board mid-failover would let the
-+    # deadline drift between attempts.
++    # One deadline per turn, not per attempt: a credential rotation replays the
++    # same turn, so it only gets the time the earlier attempts left. The silence
++    # budget is about one process and starts over with each attempt.
 +    turn_timeout, idle_timeout = _resolve_turn_budget()
++    deadline = time.monotonic() + turn_timeout
++    ceiling_error = f"Claude Code turn exceeded its {turn_timeout:.0f}s ceiling"
 +
 +    while attempts < max_attempts:
 +        config_dir = _selected_claude_config_dir(agent)
@@ -887,6 +891,18 @@ index 000000000..a1298ee87
 +        if config_dir in tried_dirs:
 +            break
 +        tried_dirs.add(config_dir)
++        remaining = deadline - time.monotonic()
++        if remaining <= 0:
++            turn = ClaudeTurnResult(
++                error=ceiling_error,
++                status_code=504,
++                interrupted=True,
++                should_retire=True,
++                timed_out=True,
++            )
++            break
++        if attempts:
++            _on_status("Claude credential rotated; retrying turn")
 +        attempts += 1
 +
 +        session = ClaudeCodeSession(
@@ -908,7 +924,7 @@ index 000000000..a1298ee87
 +        try:
 +            turn = session.run_turn(
 +                prompt=prompt,
-+                timeout=turn_timeout,
++                timeout=remaining,
 +                idle_timeout=idle_timeout,
 +            )
 +        finally:
@@ -916,6 +932,10 @@ index 000000000..a1298ee87
 +            if getattr(agent, "_claude_code_session", None) is session:
 +                agent._claude_code_session = None
 +
++        if attempts > 1 and turn.timed_out and time.monotonic() >= deadline:
++            # The session only knows the remainder it was given. Report the
++            # ceiling the operator configured.
++            turn.error = ceiling_error
 +        if turn.error is None or turn.interrupted:
 +            break
 +        if turn.status_code not in {401, 429}:
@@ -941,7 +961,6 @@ index 000000000..a1298ee87
 +        )
 +        if not recovered:
 +            break
-+        _on_status("Claude credential rotated; retrying turn")
 +
 +    if turn is None:
 +        return {
@@ -1274,10 +1293,10 @@ index 8cdde8403..ff142f3c4 100644
      method = getattr(getattr(agent, "_codex_session", None), name, None)
 diff --git a/agent/transports/claude_code_session.py b/agent/transports/claude_code_session.py
 new file mode 100644
-index 000000000..66ed404ba
+index 000000000..eefe63cd8
 --- /dev/null
 +++ b/agent/transports/claude_code_session.py
-@@ -0,0 +1,835 @@
+@@ -0,0 +1,840 @@
 +"""Streaming Claude Code runtime for Hermes.
 +
 +Claude Code owns the agent loop and executes its native tools.  This module
@@ -1834,6 +1853,9 @@ index 000000000..66ed404ba
 +        timeout: float = _DEFAULT_TURN_TIMEOUT,
 +        idle_timeout: float = _DEFAULT_IDLE_TIMEOUT,
 +    ) -> ClaudeTurnResult:
++        # Counted from entry and never rounded up: after a credential rotation
++        # the caller passes what is left of the turn, possibly under a second.
++        hard_deadline = time.monotonic() + float(timeout)
 +        result = ClaudeTurnResult()
 +        projector = ClaudeEventProjector()
 +        stdout_queue: queue.Queue[tuple[str, Optional[str]]] = queue.Queue()
@@ -1893,7 +1915,6 @@ index 000000000..66ed404ba
 +            result.should_retire = True
 +
 +        idle_budget = max(float(idle_timeout), 1.0)
-+        hard_deadline = time.monotonic() + max(float(timeout), 1.0)
 +        idle_deadline = time.monotonic() + idle_budget
 +        grace_deadline: Optional[float] = None
 +        idle_strike = False
@@ -1937,7 +1958,10 @@ index 000000000..66ed404ba
 +                    self.request_interrupt()
 +                    break
 +            try:
-+                item_type, raw_line = stdout_queue.get(timeout=0.25)
++                # Wake at the ceiling itself, so a late answer is not accepted
++                # just because it landed inside the last poll.
++                poll = 0.25 if saw_result else min(0.25, hard_deadline - now)
++                item_type, raw_line = stdout_queue.get(timeout=poll)
 +            except queue.Empty:
 +                if proc.poll() is not None and not stdout_thread.is_alive():
 +                    reached_eof = True
@@ -2898,10 +2922,10 @@ index c10cdb89f..15173264a 100644
      # Prevent auto-seeding from Codex CLI tokens on the host
 diff --git a/tests/agent/transports/test_claude_code_session.py b/tests/agent/transports/test_claude_code_session.py
 new file mode 100644
-index 000000000..aedd35c98
+index 000000000..78548d240
 --- /dev/null
 +++ b/tests/agent/transports/test_claude_code_session.py
-@@ -0,0 +1,793 @@
+@@ -0,0 +1,808 @@
 +from __future__ import annotations
 +
 +import json
@@ -3695,6 +3719,21 @@ index 000000000..aedd35c98
 +    assert session._environment()["MCP_TIMEOUT"] == "120000"
 +    monkeypatch.setenv("MCP_TIMEOUT", "45000")
 +    assert session._environment()["MCP_TIMEOUT"] == "45000"
++
++
++def test_a_subsecond_ceiling_is_not_rounded_up(monkeypatch, tmp_path):
++    # After a rotation the attempt gets what is left of the turn, which can be
++    # a fraction of a second. An answer past that instant is late, not a result.
++    process = _ScheduledProcess(
++        [(0.4, _line({"type": "result", "subtype": "success", "result": "late"}))],
++        linger=False,
++    )
++    session = _session_over(monkeypatch, tmp_path, process)
++
++    result = session.run_turn(prompt="hello", timeout=0.3, idle_timeout=30.0)
++
++    assert result.timed_out is True
++    assert result.final_text == ""
 diff --git a/tests/agent/transports/test_hermes_tools_mcp_server.py b/tests/agent/transports/test_hermes_tools_mcp_server.py
 index b6134302d..829f68e9f 100644
 --- a/tests/agent/transports/test_hermes_tools_mcp_server.py
@@ -4233,12 +4272,14 @@ index 000000000..8f7a32494
 +    assert agent._client_kwargs["claude_config_dir"] == str(tmp_path / "two")
 diff --git a/tests/run_agent/test_claude_code_runtime.py b/tests/run_agent/test_claude_code_runtime.py
 new file mode 100644
-index 000000000..66404eeb3
+index 000000000..cd06050e2
 --- /dev/null
 +++ b/tests/run_agent/test_claude_code_runtime.py
-@@ -0,0 +1,618 @@
+@@ -0,0 +1,759 @@
 +from __future__ import annotations
 +
++import json
++import time
 +from pathlib import Path
 +from types import SimpleNamespace
 +from unittest.mock import MagicMock, patch
@@ -4834,7 +4875,7 @@ index 000000000..66404eeb3
 +    with patch.object(agent, "_spawn_background_review", return_value=None):
 +        agent.run_conversation("hello")
 +
-+    assert seen == {"timeout": 1234.0, "idle_timeout": 56.0}
++    assert seen == {"timeout": pytest.approx(1234.0, abs=5), "idle_timeout": 56.0}
 +
 +
 +def test_turn_usage_is_queued_on_the_session_store(monkeypatch):
@@ -4855,3 +4896,142 @@ index 000000000..66404eeb3
 +
 +    usage = agent._session_db.queue_token_counts.call_args.kwargs
 +    assert (usage["input_tokens"], usage["output_tokens"]) == (7, 3)
++
++
++def _rotating_agent(monkeypatch, tmp_path, *scripts, recover_delay=0.0):
++    """An agent with one account per script, each run as a real fake CLI.
++
++    Only the executable is replaced: the runtime loop, the transport and its
++    deadlines are the real ones.
++    """
++    _clear_budget_env(monkeypatch)
++    _no_config(monkeypatch)
++    dirs = []
++    for index, script in enumerate(scripts):
++        account = tmp_path / f"account-{index}"
++        account.mkdir()
++        (account / "turn.sh").write_text(script)
++        dirs.append(str(account))
++    cli = tmp_path / "claude"
++    cli.write_text(
++        "#!/bin/sh\ncat >/dev/null\n"
++        'echo started >> "$CLAUDE_CONFIG_DIR/starts"\n'
++        '. "$CLAUDE_CONFIG_DIR/turn.sh"\n'
++    )
++    cli.chmod(0o755)
++    monkeypatch.setattr(
++        "agent.transports.claude_code_session.shutil.which", lambda _: str(cli)
++    )
++    monkeypatch.setattr(
++        "agent.claude_runtime._selected_claude_setup_token", lambda _dir: "token"
++    )
++    agent = _make_agent()
++    pool = MagicMock()
++    pool.entries.return_value = [SimpleNamespace() for _ in dirs]
++    agent._credential_pool = pool
++    agent._client_kwargs["claude_config_dir"] = dirs[0]
++    remaining = iter(dirs[1:])
++
++    def recover(**_kwargs):
++        time.sleep(recover_delay)
++        agent._client_kwargs["claude_config_dir"] = next(remaining)
++        return True, False
++
++    agent._recover_with_credential_pool = MagicMock(side_effect=recover)
++    return agent, [Path(path) / "starts" for path in dirs]
++
++
++def _cli_result(delay, text, status=None):
++    payload = {"type": "result", "subtype": "success", "result": text}
++    if status is not None:
++        payload.update(is_error=True, api_error_status=status)
++    return f"sleep {delay}\nprintf '%s\\n' '{json.dumps(payload)}'\n"
++
++
++@pytest.mark.parametrize("status", [401, 429])
++def test_rotation_does_not_restart_the_turn_ceiling(status, monkeypatch, tmp_path):
++    # Each attempt fits the ceiling alone; together they do not.
++    agent, starts = _rotating_agent(
++        monkeypatch, tmp_path,
++        _cli_result(1.4, "account refused", status), _cli_result(1.4, "too late"),
++    )
++    monkeypatch.setenv("HERMES_CLAUDE_TURN_TIMEOUT", "2")
++
++    result = agent.run_conversation("hello")
++
++    assert all(path.exists() for path in starts)
++    assert result["completed"] is False
++    assert result["failed"] is True
++    assert result["failure_reason"] == "turn_timeout"
++    # The operator reads the ceiling they configured, not the last remainder.
++    assert result["error"] == "Claude Code turn exceeded its 2s ceiling"
++
++
++def test_no_attempt_starts_once_the_turn_time_is_spent(monkeypatch, tmp_path):
++    agent, starts = _rotating_agent(
++        monkeypatch, tmp_path,
++        _cli_result(0.1, "account refused", 429), _cli_result(0, "too late"),
++        recover_delay=1.2,
++    )
++    monkeypatch.setenv("HERMES_CLAUDE_TURN_TIMEOUT", "1")
++
++    result = agent.run_conversation("hello")
++
++    assert starts[0].exists()
++    assert not starts[1].exists()
++    assert result["api_calls"] == 1
++    assert result["completed"] is False
++    assert result["failed"] is True
++    assert result["failure_reason"] == "turn_timeout"
++    assert result["final_response"] == "Claude Code turn exceeded its 1s ceiling"
++
++
++def test_rotation_within_the_turn_ceiling_still_succeeds(monkeypatch, tmp_path):
++    agent, starts = _rotating_agent(
++        monkeypatch, tmp_path,
++        _cli_result(0.3, "account refused", 429), _cli_result(0.3, "recovered"),
++    )
++    monkeypatch.setenv("HERMES_CLAUDE_TURN_TIMEOUT", "20")
++
++    with patch.object(agent, "_spawn_background_review", return_value=None):
++        result = agent.run_conversation("hello")
++
++    assert all(path.exists() for path in starts)
++    assert result["api_calls"] == 2
++    assert result["completed"] is True
++    assert result["final_response"] == "recovered"
++    assert result.get("failure_reason") is None
++
++
++def test_each_attempt_gets_the_remaining_time_and_a_full_silence_budget(monkeypatch):
++    _clear_budget_env(monkeypatch)
++    _no_config(monkeypatch)
++    monkeypatch.setenv("HERMES_CLAUDE_TURN_TIMEOUT", "100")
++    monkeypatch.setenv("HERMES_CLAUDE_IDLE_TIMEOUT", "50")
++    seen = []
++
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
++        seen.append((timeout, idle_timeout))
++        if len(seen) == 1:
++            time.sleep(0.2)
++            return ClaudeTurnResult(error="account refused", status_code=429)
++        return ClaudeTurnResult(final_text="ok")
++
++    monkeypatch.setattr(ClaudeCodeSession, "run_turn", fake_run_turn)
++    agent = _make_agent()
++    pool = MagicMock()
++    pool.entries.return_value = [SimpleNamespace(), SimpleNamespace()]
++    agent._credential_pool = pool
++    agent._client_kwargs["claude_config_dir"] = "/tmp/claude-a"
++
++    def recover(**_kwargs):
++        agent._client_kwargs["claude_config_dir"] = "/tmp/claude-b"
++        return True, False
++
++    agent._recover_with_credential_pool = MagicMock(side_effect=recover)
++    with patch.object(agent, "_spawn_background_review", return_value=None):
++        agent.run_conversation("hello")
++
++    assert seen[0][0] == pytest.approx(100, abs=0.15)
++    assert seen[1][0] <= seen[0][0] - 0.2
++    assert [idle for _, idle in seen] == [50.0, 50.0]

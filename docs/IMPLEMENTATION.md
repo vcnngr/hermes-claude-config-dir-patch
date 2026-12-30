@@ -29,8 +29,10 @@ Rules specific to this port:
   no direct update.
 - The turn ceiling resolves as env, `config.yaml`, the card's
   `max_runtime_seconds` (read-only from `HERMES_KANBAN_DB`), default. It is
-  resolved once per turn, so a rotation does not move the deadline. Zero and
-  negative overrides are ignored.
+  resolved once per turn into one monotonic deadline: after a 401/429 rotation
+  the next account gets only the time left, even under a second, and no attempt
+  starts once it is spent. The silence budget starts over with each attempt.
+  Zero and negative overrides are ignored.
 - `timed_out` separates a deadline from an operator `/stop`, which also sets
   `interrupted`. Only the deadline sets `failed` and
   `failure_reason: turn_timeout`.
@@ -94,6 +96,7 @@ selected pool entry
   -> project completed assistant/tool events into Hermes session history
   -> compose standalone assistant blocks for complete gateway delivery
   -> classify 401/429 and rotate before tool execution only
+     (within the same turn deadline on v1.1.2)
 ```
 
 Turn bounding sits in the same read loop. Two budgets run in parallel:

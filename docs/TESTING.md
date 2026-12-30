@@ -8,9 +8,9 @@ with the release's test dependencies. Keep its Git metadata outside the
 real Hermes home so the test guard can enforce profile isolation.
 
 That run was on the first v1.1.2 patch. The current patch was run on Linux with
-Python 3.14: the same 11 files gave 295 passed and 31 skipped (macOS Keychain
+Python 3.14: the same 11 files gave 301 passed and 31 skipped (macOS Keychain
 tests, whose code did not change), and the 9 files in the second command gave
-79 passed. macOS was not run again.
+79 passed. The current patch was not run on macOS.
 
 ```bash
 scripts/run_tests.sh \
@@ -36,6 +36,11 @@ scripts/run_tests.sh \
 ```
 
 Each fix made after the first v1.1.2 patch has a test that fails without it.
+
+The turn ceiling across a rotation is tested with fake `claude` executables run
+by the real loop and transport: a 401/429 after 1.4 s and an answer 1.4 s later
+under a 2 s ceiling must end as `turn_timeout`, no process starts once the time
+is spent, and a rotation that fits the ceiling still succeeds.
 
 Installer v0.2.0 passed 13 tests (`python3 -m pytest -q tests` in this
 repository). A clean v1.1.2 checkout passed install, status, repeat install
