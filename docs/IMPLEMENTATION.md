@@ -29,10 +29,25 @@ Rules specific to this port:
   no direct update.
 - The turn ceiling resolves as env, `config.yaml`, the card's
   `max_runtime_seconds` (read-only from `HERMES_KANBAN_DB`), default. It is
-  resolved once per turn into one monotonic deadline: after a 401/429 rotation
-  the next account gets only the time left, even under a second, and no attempt
-  starts once it is spent. The silence budget starts over with each attempt.
-  Zero and negative overrides are ignored.
+  resolved once per turn into one monotonic deadline, and that instant, not a
+  remainder, is what every attempt receives: after a 401/429 rotation the next
+  account gets only the time left, even under a second. The silence budget
+  starts over with each attempt. Zero and negative overrides are ignored.
+- The count starts in `run_claude_code_turn`, once the prompt is composed and
+  the budget resolved, just before the first account is selected. What comes
+  earlier (agent construction, credential pool load, first imports, prompt
+  assembly) is not counted; on a cold start that can add about a second to what
+  the user waits.
+- `ClaudeCodeSession.run_turn` checks the deadline after the status callback,
+  the session setup, and the building of the command and environment, right
+  before `Popen`. Past it no process starts, on the first attempt too. The start
+  itself cannot be interrupted: if the time runs out during `Popen` the process
+  exists, but it is not given the prompt and is terminated. A caller that passes
+  only `timeout` gets that duration counted from its own call.
+- Not bounded by the deadline: up to 30 s of stream draining and 10 s of process
+  shutdown after an attempt ends, writing the prompt to a process that never
+  reads it, and a callback that blocks. The time they take counts, but they are
+  not cut short.
 - `timed_out` separates a deadline from an operator `/stop`, which also sets
   `interrupted`. Only the deadline sets `failed` and
   `failure_reason: turn_timeout`.

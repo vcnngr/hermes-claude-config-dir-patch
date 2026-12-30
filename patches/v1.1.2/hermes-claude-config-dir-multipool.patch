@@ -497,10 +497,10 @@ index 000000000..cc3fffd8e
 +    return now_ms < (expires_at - 60_000)
 diff --git a/agent/claude_runtime.py b/agent/claude_runtime.py
 new file mode 100644
-index 000000000..6a01dcb5d
+index 000000000..c72877eda
 --- /dev/null
 +++ b/agent/claude_runtime.py
-@@ -0,0 +1,565 @@
+@@ -0,0 +1,554 @@
 +"""Claude Code external-agent runtime.
 +
 +This path bypasses Hermes' model/tool loop.  Claude Code receives the complete
@@ -816,7 +816,6 @@ index 000000000..6a01dcb5d
 +    from agent.runtime_cwd import resolve_agent_cwd
 +    from agent.transports.claude_code_session import (
 +        ClaudeCodeSession,
-+        ClaudeTurnResult,
 +        build_turn_prompt,
 +    )
 +
@@ -883,7 +882,6 @@ index 000000000..6a01dcb5d
 +    # budget is about one process and starts over with each attempt.
 +    turn_timeout, idle_timeout = _resolve_turn_budget()
 +    deadline = time.monotonic() + turn_timeout
-+    ceiling_error = f"Claude Code turn exceeded its {turn_timeout:.0f}s ceiling"
 +
 +    while attempts < max_attempts:
 +        config_dir = _selected_claude_config_dir(agent)
@@ -891,19 +889,11 @@ index 000000000..6a01dcb5d
 +        if config_dir in tried_dirs:
 +            break
 +        tried_dirs.add(config_dir)
-+        remaining = deadline - time.monotonic()
-+        if remaining <= 0:
-+            turn = ClaudeTurnResult(
-+                error=ceiling_error,
-+                status_code=504,
-+                interrupted=True,
-+                should_retire=True,
-+                timed_out=True,
-+            )
-+            break
-+        if attempts:
++        # Only decides whether to announce the retry. The status callback and the
++        # setup below can be slow, so the session itself checks the deadline
++        # again right before it starts a process.
++        if attempts and time.monotonic() < deadline:
 +            _on_status("Claude credential rotated; retrying turn")
-+        attempts += 1
 +
 +        session = ClaudeCodeSession(
 +            claude_config_dir=config_dir,
@@ -924,7 +914,8 @@ index 000000000..6a01dcb5d
 +        try:
 +            turn = session.run_turn(
 +                prompt=prompt,
-+                timeout=remaining,
++                timeout=turn_timeout,
++                deadline=deadline,
 +                idle_timeout=idle_timeout,
 +            )
 +        finally:
@@ -932,10 +923,8 @@ index 000000000..6a01dcb5d
 +            if getattr(agent, "_claude_code_session", None) is session:
 +                agent._claude_code_session = None
 +
-+        if attempts > 1 and turn.timed_out and time.monotonic() >= deadline:
-+            # The session only knows the remainder it was given. Report the
-+            # ceiling the operator configured.
-+            turn.error = ceiling_error
++        if turn.attempted:
++            attempts += 1
 +        if turn.error is None or turn.interrupted:
 +            break
 +        if turn.status_code not in {401, 429}:
@@ -1293,10 +1282,10 @@ index 8cdde8403..ff142f3c4 100644
      method = getattr(getattr(agent, "_codex_session", None), name, None)
 diff --git a/agent/transports/claude_code_session.py b/agent/transports/claude_code_session.py
 new file mode 100644
-index 000000000..eefe63cd8
+index 000000000..2890ade37
 --- /dev/null
 +++ b/agent/transports/claude_code_session.py
-@@ -0,0 +1,840 @@
+@@ -0,0 +1,861 @@
 +"""Streaming Claude Code runtime for Hermes.
 +
 +Claude Code owns the agent loop and executes its native tools.  This module
@@ -1617,6 +1606,9 @@ index 000000000..eefe63cd8
 +    # caller has to tell "the operator cut this" from "we cut this", because
 +    # only the latter is a failed run the worker must report as such.
 +    timed_out: bool = False
++    # False when the time ran out before Claude was given the prompt, so the
++    # caller does not count a call that was never made.
++    attempted: bool = True
 +
 +
 +class ClaudeEventProjector:
@@ -1846,16 +1838,27 @@ index 000000000..eefe63cd8
 +        if proc is not None and proc.poll() is None:
 +            self.request_interrupt()
 +
++    @staticmethod
++    def _expire(result: ClaudeTurnResult, reason: str) -> None:
++        result.error = f"Claude Code turn {reason}"
++        result.status_code = 504
++        result.interrupted = True
++        result.should_retire = True
++        result.timed_out = True
++
 +    def run_turn(
 +        self,
 +        *,
 +        prompt: str,
 +        timeout: float = _DEFAULT_TURN_TIMEOUT,
 +        idle_timeout: float = _DEFAULT_IDLE_TIMEOUT,
++        deadline: Optional[float] = None,
 +    ) -> ClaudeTurnResult:
-+        # Counted from entry and never rounded up: after a credential rotation
-+        # the caller passes what is left of the turn, possibly under a second.
-+        hard_deadline = time.monotonic() + float(timeout)
++        # ``deadline`` is an absolute ``time.monotonic()`` instant shared by every
++        # attempt of one turn; ``timeout`` is then only the ceiling to report. A
++        # caller that has just a duration gets it counted from here, not rounded.
++        hard_deadline = time.monotonic() + float(timeout) if deadline is None else deadline
++        ceiling_reason = f"exceeded its {timeout:.0f}s ceiling"
 +        result = ClaudeTurnResult()
 +        projector = ClaudeEventProjector()
 +        stdout_queue: queue.Queue[tuple[str, Optional[str]]] = queue.Queue()
@@ -1864,15 +1867,22 @@ index 000000000..eefe63cd8
 +        self._interrupt_event.clear()
 +
 +        try:
++            # Building these reads files and searches PATH. Do it first, so that
++            # nothing slow sits between the check and the start.
++            command, env = self._command(), self._environment()
++            if time.monotonic() >= hard_deadline:
++                self._expire(result, ceiling_reason)
++                result.attempted = False
++                return result
 +            proc = subprocess.Popen(
-+                self._command(),
++                command,
 +                stdin=subprocess.PIPE,
 +                stdout=subprocess.PIPE,
 +                stderr=subprocess.PIPE,
 +                text=True,
 +                bufsize=1,
 +                cwd=self.cwd,
-+                env=self._environment(),
++                env=env,
 +            )
 +        except Exception as exc:
 +            result.error = f"Claude Code startup failed: {exc}"
@@ -1906,7 +1916,11 @@ index 000000000..eefe63cd8
 +
 +        try:
 +            assert proc.stdin is not None
-+            proc.stdin.write(prompt)
++            # Starting a process takes time too. Once the turn is over the prompt
++            # is withheld and the loop below ends the attempt.
++            result.attempted = time.monotonic() < hard_deadline
++            if result.attempted:
++                proc.stdin.write(prompt)
 +            proc.stdin.close()
 +        except Exception as exc:
 +            self.request_interrupt()
@@ -1948,13 +1962,9 @@ index 000000000..eefe63cd8
 +                else:
 +                    idle_strike = False
 +                if now >= hard_deadline:
-+                    expiry = f"exceeded its {timeout:.0f}s ceiling"
++                    expiry = ceiling_reason
 +                if expiry is not None:
-+                    result.error = f"Claude Code turn {expiry}"
-+                    result.status_code = 504
-+                    result.interrupted = True
-+                    result.should_retire = True
-+                    result.timed_out = True
++                    self._expire(result, expiry)
 +                    self.request_interrupt()
 +                    break
 +            try:
@@ -2922,10 +2932,10 @@ index c10cdb89f..15173264a 100644
      # Prevent auto-seeding from Codex CLI tokens on the host
 diff --git a/tests/agent/transports/test_claude_code_session.py b/tests/agent/transports/test_claude_code_session.py
 new file mode 100644
-index 000000000..78548d240
+index 000000000..b3a59b95c
 --- /dev/null
 +++ b/tests/agent/transports/test_claude_code_session.py
-@@ -0,0 +1,808 @@
+@@ -0,0 +1,842 @@
 +from __future__ import annotations
 +
 +import json
@@ -3734,6 +3744,40 @@ index 000000000..78548d240
 +
 +    assert result.timed_out is True
 +    assert result.final_text == ""
++
++
++def test_the_deadline_is_absolute_and_the_ceiling_only_reported(monkeypatch, tmp_path):
++    process = _ScheduledProcess(
++        [(0.4, _line({"type": "result", "subtype": "success", "result": "late"}))],
++        linger=False,
++    )
++    session = _session_over(monkeypatch, tmp_path, process)
++
++    result = session.run_turn(
++        prompt="hello", timeout=30.0, idle_timeout=30.0, deadline=time.monotonic() + 0.2
++    )
++
++    assert result.timed_out is True
++    assert result.attempted is True
++    assert result.error == "Claude Code turn exceeded its 30s ceiling"
++
++
++def test_a_process_that_starts_too_late_never_gets_the_prompt(monkeypatch, tmp_path):
++    process = _ScheduledProcess([])
++    session = _session_over(monkeypatch, tmp_path, process)
++    monkeypatch.setattr(
++        "agent.transports.claude_code_session.subprocess.Popen",
++        lambda *args, **kwargs: (time.sleep(0.3), process)[1],
++    )
++    written = []
++    process.stdin.write = written.append
++
++    result = session.run_turn(prompt="hello", timeout=0.2, idle_timeout=30.0)
++
++    assert written == []
++    assert process.terminated is True
++    assert result.timed_out is True
++    assert result.attempted is False
 diff --git a/tests/agent/transports/test_hermes_tools_mcp_server.py b/tests/agent/transports/test_hermes_tools_mcp_server.py
 index b6134302d..829f68e9f 100644
 --- a/tests/agent/transports/test_hermes_tools_mcp_server.py
@@ -4272,10 +4316,10 @@ index 000000000..8f7a32494
 +    assert agent._client_kwargs["claude_config_dir"] == str(tmp_path / "two")
 diff --git a/tests/run_agent/test_claude_code_runtime.py b/tests/run_agent/test_claude_code_runtime.py
 new file mode 100644
-index 000000000..cd06050e2
+index 000000000..5af179811
 --- /dev/null
 +++ b/tests/run_agent/test_claude_code_runtime.py
-@@ -0,0 +1,759 @@
+@@ -0,0 +1,811 @@
 +from __future__ import annotations
 +
 +import json
@@ -4377,7 +4421,7 @@ index 000000000..cd06050e2
 +
 +
 +def test_agent_runtime_streams_and_never_reexecutes_projected_tools(monkeypatch):
-+    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None, deadline=None):
 +        self.on_text_delta("work")
 +        self.on_tool_started("Bash", {"command": "printf ok"})
 +        self.on_tool_completed("Bash")
@@ -4446,7 +4490,7 @@ index 000000000..cd06050e2
 +    answer = "GPU status and the independent review plan."
 +    wake_ack = "Waiting. The harness will wake me on task completion."
 +
-+    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None, deadline=None):
 +        return ClaudeTurnResult(
 +            final_text=wake_ack,
 +            projected_messages=[
@@ -4559,7 +4603,7 @@ index 000000000..cd06050e2
 +        lambda config_dir: f"token:{Path(config_dir).name}",
 +    )
 +
-+    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None, deadline=None):
 +        calls.append((self.claude_config_dir, self.oauth_token))
 +        if self.claude_config_dir.endswith("claude-a"):
 +            return ClaudeTurnResult(
@@ -4610,7 +4654,7 @@ index 000000000..cd06050e2
 +        lambda config_dir: f"token:{Path(config_dir).name}",
 +    )
 +
-+    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None, deadline=None):
 +        if self.claude_config_dir.endswith("claude-capped"):
 +            notice = "You've hit your weekly limit · resets Jul 31 at 4am (Europe/Rome)"
 +            return ClaudeTurnResult(
@@ -4651,7 +4695,7 @@ index 000000000..cd06050e2
 +    """With the pool dry the cap still must not read as a completed turn."""
 +    notice = "You've hit your weekly limit · resets Jul 31 at 4am (Europe/Rome)"
 +
-+    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None, deadline=None):
 +        return ClaudeTurnResult(final_text=notice, error=notice, status_code=429)
 +
 +    monkeypatch.setattr(ClaudeCodeSession, "run_turn", fake_run_turn)
@@ -4669,7 +4713,7 @@ index 000000000..cd06050e2
 +
 +
 +def test_failover_never_replays_after_native_tool_started(monkeypatch):
-+    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None, deadline=None):
 +        return ClaudeTurnResult(
 +            error="rate limit after tool",
 +            status_code=429,
@@ -4813,7 +4857,7 @@ index 000000000..cd06050e2
 +    ``completed=False`` and ``partial`` also describe an operator /stop, so on
 +    their own they do not tell the caller that the run failed, or why.
 +    """
-+    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None, deadline=None):
 +        return ClaudeTurnResult(
 +            error="Claude Code turn exceeded its 3600s ceiling",
 +            status_code=504,
@@ -4838,7 +4882,7 @@ index 000000000..cd06050e2
 +def test_an_ordinary_error_is_not_reported_as_a_timeout(monkeypatch):
 +    # The stamp must stay pinned to the deadline. A cap notice or an auth
 +    # failure is a different class of failure and is routed elsewhere.
-+    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None, deadline=None):
 +        return ClaudeTurnResult(error="not logged in", status_code=401)
 +
 +    monkeypatch.setattr(ClaudeCodeSession, "run_turn", fake_run_turn)
@@ -4862,9 +4906,10 @@ index 000000000..cd06050e2
 +    monkeypatch.setenv("HERMES_CLAUDE_IDLE_TIMEOUT", "56")
 +    seen = {}
 +
-+    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None, deadline=None):
 +        seen["timeout"] = timeout
 +        seen["idle_timeout"] = idle_timeout
++        seen["left"] = deadline - time.monotonic()
 +        return ClaudeTurnResult(final_text="ok")
 +
 +    monkeypatch.setattr(ClaudeCodeSession, "run_turn", fake_run_turn)
@@ -4875,7 +4920,7 @@ index 000000000..cd06050e2
 +    with patch.object(agent, "_spawn_background_review", return_value=None):
 +        agent.run_conversation("hello")
 +
-+    assert seen == {"timeout": pytest.approx(1234.0, abs=5), "idle_timeout": 56.0}
++    assert seen == {"timeout": 1234.0, "idle_timeout": 56.0, "left": pytest.approx(1234.0, abs=5)}
 +
 +
 +def test_turn_usage_is_queued_on_the_session_store(monkeypatch):
@@ -4986,6 +5031,58 @@ index 000000000..cd06050e2
 +    assert result["final_response"] == "Claude Code turn exceeded its 1s ceiling"
 +
 +
++@pytest.mark.parametrize("slow", ["status", "session", "environment"])
++def test_no_attempt_starts_when_its_setup_outlives_the_turn(slow, monkeypatch, tmp_path):
++    # There is time left when the account rotates, and none once the slow step
++    # that precedes the process is over.
++    agent, starts = _rotating_agent(
++        monkeypatch, tmp_path,
++        _cli_result(1.4, "account refused", 429), _cli_result(0.1, "too late"),
++    )
++    monkeypatch.setenv("HERMES_CLAUDE_TURN_TIMEOUT", "2")
++    if slow == "status":
++        agent.status_callback = lambda _kind, message: (
++            time.sleep(0.85) if "credential rotated" in message else None
++        )
++    else:
++        name = "__init__" if slow == "session" else "_environment"
++        real, calls = getattr(ClaudeCodeSession, name), []
++
++        def delayed(self, *args, **kwargs):
++            calls.append(name)
++            if len(calls) == 2:
++                time.sleep(0.85)
++            return real(self, *args, **kwargs)
++
++        monkeypatch.setattr(ClaudeCodeSession, name, delayed)
++
++    result = agent.run_conversation("hello")
++
++    assert starts[0].exists()
++    assert not starts[1].exists()
++    assert result["api_calls"] == 1
++    assert result["completed"] is False
++    assert result["failed"] is True
++    assert result["failure_reason"] == "turn_timeout"
++    assert result["error"] == "Claude Code turn exceeded its 2s ceiling"
++
++
++def test_the_first_attempt_does_not_start_when_its_setup_outlives_the_turn(monkeypatch, tmp_path):
++    agent, starts = _rotating_agent(monkeypatch, tmp_path, _cli_result(0, "too late"))
++    monkeypatch.setenv("HERMES_CLAUDE_TURN_TIMEOUT", "0.5")
++    real = ClaudeCodeSession._environment
++    monkeypatch.setattr(
++        ClaudeCodeSession, "_environment", lambda self: (time.sleep(0.6), real(self))[1]
++    )
++
++    result = agent.run_conversation("hello")
++
++    assert not starts[0].exists()
++    assert result["api_calls"] == 0
++    assert result["failed"] is True
++    assert result["failure_reason"] == "turn_timeout"
++
++
 +def test_rotation_within_the_turn_ceiling_still_succeeds(monkeypatch, tmp_path):
 +    agent, starts = _rotating_agent(
 +        monkeypatch, tmp_path,
@@ -5003,17 +5100,16 @@ index 000000000..cd06050e2
 +    assert result.get("failure_reason") is None
 +
 +
-+def test_each_attempt_gets_the_remaining_time_and_a_full_silence_budget(monkeypatch):
++def test_attempts_share_one_deadline_and_get_a_full_silence_budget(monkeypatch):
 +    _clear_budget_env(monkeypatch)
 +    _no_config(monkeypatch)
 +    monkeypatch.setenv("HERMES_CLAUDE_TURN_TIMEOUT", "100")
 +    monkeypatch.setenv("HERMES_CLAUDE_IDLE_TIMEOUT", "50")
 +    seen = []
 +
-+    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
-+        seen.append((timeout, idle_timeout))
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None, deadline=None):
++        seen.append((timeout, idle_timeout, deadline))
 +        if len(seen) == 1:
-+            time.sleep(0.2)
 +            return ClaudeTurnResult(error="account refused", status_code=429)
 +        return ClaudeTurnResult(final_text="ok")
 +
@@ -5032,6 +5128,6 @@ index 000000000..cd06050e2
 +    with patch.object(agent, "_spawn_background_review", return_value=None):
 +        agent.run_conversation("hello")
 +
-+    assert seen[0][0] == pytest.approx(100, abs=0.15)
-+    assert seen[1][0] <= seen[0][0] - 0.2
-+    assert [idle for _, idle in seen] == [50.0, 50.0]
++    # The absolute instant travels, never a remainder that goes stale on the way.
++    assert seen[0] == seen[1]
++    assert seen[0][:2] == (100.0, 50.0)
