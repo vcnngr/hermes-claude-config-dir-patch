@@ -497,10 +497,10 @@ index 000000000..cc3fffd8e
 +    return now_ms < (expires_at - 60_000)
 diff --git a/agent/claude_runtime.py b/agent/claude_runtime.py
 new file mode 100644
-index 000000000..b62cf532d
+index 000000000..a1298ee87
 --- /dev/null
 +++ b/agent/claude_runtime.py
-@@ -0,0 +1,442 @@
+@@ -0,0 +1,546 @@
 +"""Claude Code external-agent runtime.
 +
 +This path bypasses Hermes' model/tool loop.  Claude Code receives the complete
@@ -513,7 +513,7 @@ index 000000000..b62cf532d
 +import logging
 +import os
 +import platform
-+from typing import Any, Dict, List
++from typing import Any, Dict, List, Optional, Tuple
 +
 +
 +logger = logging.getLogger(__name__)
@@ -524,6 +524,95 @@ index 000000000..b62cf532d
 +        return max(int(value or 0), 0)
 +    except (TypeError, ValueError):
 +        return 0
++
++
++def _positive_seconds(value: Any) -> Optional[float]:
++    """A duration override, or None when absent or not a usable number.
++
++    Zero and negatives are rejected rather than clamped: a deadline of zero
++    would expire the turn before Claude emits its first byte, so an operator
++    typo must fall through to the next source instead of disabling the runtime.
++    """
++    try:
++        seconds = float(value)
++    except (TypeError, ValueError):
++        return None
++    return seconds if seconds > 0 else None
++
++
++def _kanban_card_runtime_allowance() -> Optional[float]:
++    """The runtime budget the board gave the card this worker is serving.
++
++    A Kanban card carries its own ``max_runtime_seconds``, but the dispatcher
++    puts the task id and board path in the worker environment without the
++    budget itself, so read it from the board directly.  Without this the turn
++    ceiling is a constant and a card budgeted for three hours is handed a
++    one-hour turn: it cannot finish however well it behaves.
++
++    Read-only and best-effort — the board is a live database owned by the
++    dispatcher, and no turn should fail because a status query did not answer.
++    """
++    task_id = str(os.environ.get("HERMES_KANBAN_TASK") or "").strip()
++    db_path = str(os.environ.get("HERMES_KANBAN_DB") or "").strip()
++    if not task_id or not db_path:
++        return None
++    conn = None
++    try:
++        import sqlite3
++
++        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
++        row = conn.execute(
++            "SELECT max_runtime_seconds FROM tasks WHERE id = ?", (task_id,)
++        ).fetchone()
++    except Exception:
++        logger.debug("Could not read the Kanban runtime allowance", exc_info=True)
++        return None
++    finally:
++        if conn is not None:
++            try:
++                conn.close()
++            except Exception:
++                pass
++    return _positive_seconds(row[0]) if row else None
++
++
++def _resolve_turn_budget() -> Tuple[float, float]:
++    """Return ``(ceiling, silence_budget)`` for one Claude Code turn, seconds.
++
++    Precedence for the ceiling: an explicit operator setting wins — env first,
++    then ``agent.claude_code_turn_timeout`` in config.yaml — otherwise a Kanban
++    worker inherits its own card's allowance, otherwise the transport default.
++    The silence budget has no card equivalent, so it takes only the override.
++    """
++    from agent.transports.claude_code_session import (
++        _DEFAULT_IDLE_TIMEOUT,
++        _DEFAULT_TURN_TIMEOUT,
++    )
++
++    agent_cfg: Dict[str, Any] = {}
++    try:
++        from hermes_cli.config import load_config_readonly
++
++        agent_cfg = (load_config_readonly() or {}).get("agent") or {}
++    except Exception:
++        logger.debug("Could not read the Claude turn budget from config", exc_info=True)
++
++    timeout = (
++        _positive_seconds(os.environ.get("HERMES_CLAUDE_TURN_TIMEOUT"))
++        or _positive_seconds(agent_cfg.get("claude_code_turn_timeout"))
++        or _kanban_card_runtime_allowance()
++        or _DEFAULT_TURN_TIMEOUT
++    )
++    idle_timeout = (
++        _positive_seconds(os.environ.get("HERMES_CLAUDE_IDLE_TIMEOUT"))
++        or _positive_seconds(agent_cfg.get("claude_code_idle_timeout"))
++        or _DEFAULT_IDLE_TIMEOUT
++    )
++    # A silence budget above the ceiling can never be reached, so a wedged turn
++    # would be reported as "slow" instead of "stuck" and the operator would
++    # read the wrong diagnosis. Clamp rather than reject: the ceiling is the
++    # setting the operator chose deliberately.
++    return timeout, min(idle_timeout, timeout)
 +
 +
 +def _selected_claude_config_dir(agent) -> str:
@@ -681,7 +770,7 @@ index 000000000..b62cf532d
 +        try:
 +            if not agent._session_db_created:
 +                agent._ensure_db_session()
-+            agent._session_db.update_token_counts(
++            agent._session_db.queue_token_counts(
 +                agent.session_id,
 +                input_tokens=canonical.input_tokens,
 +                output_tokens=canonical.output_tokens,
@@ -787,6 +876,10 @@ index 000000000..b62cf532d
 +    attempts = 0
 +    turn = None
 +    tried_dirs: set[str] = set()
++    # Resolved once per turn, not per attempt: a credential rotation replays
++    # the same turn, and re-reading the board mid-failover would let the
++    # deadline drift between attempts.
++    turn_timeout, idle_timeout = _resolve_turn_budget()
 +
 +    while attempts < max_attempts:
 +        config_dir = _selected_claude_config_dir(agent)
@@ -813,7 +906,11 @@ index 000000000..b62cf532d
 +        )
 +        agent._claude_code_session = session
 +        try:
-+            turn = session.run_turn(prompt=prompt)
++            turn = session.run_turn(
++                prompt=prompt,
++                timeout=turn_timeout,
++                idle_timeout=idle_timeout,
++            )
 +        finally:
 +            session.close()
 +            if getattr(agent, "_claude_code_session", None) is session:
@@ -929,7 +1026,7 @@ index 000000000..b62cf532d
 +        # inferring salvage from their presence renders it twice — including
 +        # the subscription-cap notice, whose whole point is to read cleanly.
 +        final_response = f"{delivery_text}\n\n[{turn.error}]"
-+    return {
++    response = {
 +        "final_response": final_response,
 +        "messages": messages,
 +        "api_calls": attempts,
@@ -940,6 +1037,13 @@ index 000000000..b62cf532d
 +        "claude_session_id": turn.session_id,
 +        **usage_result,
 +    }
++    if getattr(turn, "timed_out", False):
++        # ``partial`` alone also describes a user /stop. A turn cut by its own
++        # deadline is a failed run on every surface, so say that and why: the
++        # reason is what a Kanban retry and the error card have to go on.
++        response["failed"] = True
++        response["failure_reason"] = "turn_timeout"
++    return response
 +
 +
 +__all__ = ["run_claude_code_turn"]
@@ -1004,7 +1108,7 @@ index 6c11502ca..4af811fc5 100644
          data.setdefault("label", payload.get("source", provider))
          data.setdefault("auth_type", AUTH_TYPE_API_KEY)
 diff --git a/agent/credential_pool/pool.py b/agent/credential_pool/pool.py
-index 2b6f86744..4ad263df6 100644
+index 2b6f86744..75fe0566a 100644
 --- a/agent/credential_pool/pool.py
 +++ b/agent/credential_pool/pool.py
 @@ -366,6 +366,15 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
@@ -1032,7 +1136,18 @@ index 2b6f86744..4ad263df6 100644
              return entry
          try:
              from agent.anthropic_credentials import claude_code_owner_matches, read_claude_code_credentials
-@@ -1440,6 +1449,8 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
+@@ -1327,6 +1336,10 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
+         if entry.auth_type != AUTH_TYPE_OAUTH:
+             return False
+         if self.provider == "anthropic" or plugin_refresh_hook(self.provider) is not None:
++            if entry.claude_config_dir and not entry.expires_at_ms and not entry.refresh_token:
++                # A `claude setup-token` login: expiresAt 0 and no refresh token. It is valid; asking for a
++                # refresh empties the pool and the turn silently leaves the Claude Code runtime.
++                return False
+             return plugin_row_is_expiring(entry)  # expiry-stamped rows: rotate 2 min ahead of expires_at_ms
+         if self.provider == "openai-codex":
+             return _codex_access_token_is_expiring(entry.access_token, CODEX_ACCESS_TOKEN_REFRESH_SKEW_SECONDS)
+@@ -1440,6 +1453,8 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
              # unhydrated duplicate as an empty key.
              if (entry.auth_type == AUTH_TYPE_API_KEY and not entry.runtime_api_key) or claude_code_row_off(self.provider, entry):
                  continue
@@ -1159,10 +1274,10 @@ index 8cdde8403..ff142f3c4 100644
      method = getattr(getattr(agent, "_codex_session", None), name, None)
 diff --git a/agent/transports/claude_code_session.py b/agent/transports/claude_code_session.py
 new file mode 100644
-index 000000000..babe2f207
+index 000000000..66ed404ba
 --- /dev/null
 +++ b/agent/transports/claude_code_session.py
-@@ -0,0 +1,805 @@
+@@ -0,0 +1,835 @@
 +"""Streaming Claude Code runtime for Hermes.
 +
 +Claude Code owns the agent loop and executes its native tools.  This module
@@ -1478,6 +1593,11 @@ index 000000000..babe2f207
 +    interrupted: bool = False
 +    should_retire: bool = False
 +    side_effects_possible: bool = False
++    # True when this turn was ended by one of its own deadlines rather than by
++    # Claude. Distinct from ``interrupted``, which a user /stop also sets: the
++    # caller has to tell "the operator cut this" from "we cut this", because
++    # only the latter is a failed run the worker must report as such.
++    timed_out: bool = False
 +
 +
 +class ClaudeEventProjector:
@@ -1613,6 +1733,10 @@ index 000000000..babe2f207
 +        if self.oauth_token:
 +            env["CLAUDE_CODE_OAUTH_TOKEN"] = self.oauth_token
 +        env.setdefault("HOME", os.path.expanduser("~"))
++        # Claude Code waits 30 s for an MCP server and then runs the turn
++        # without it. The Hermes bridge can need longer on a busy host, and a
++        # Kanban worker that loses it cannot close its card.
++        env.setdefault("MCP_TIMEOUT", "120000")
 +        return env
 +
 +    def _hermes_mcp_config(self) -> str:
@@ -1623,6 +1747,26 @@ index 000000000..babe2f207
 +            "HERMES_EXTERNAL_RUNTIME": "claude_code",
 +        }
 +        server_env["HERMES_HOME"] = str(get_hermes_home())
++        # The MCP bridge is the trusted Hermes tool executor for this Claude turn.  A Kanban
++        # worker's ownership proof is entirely environment-bound; dropping it here made read-only
++        # board calls work while every lifecycle mutation was refused as an orchestrator call.
++        # Forward only the closed Kanban/session identity set, never arbitrary process secrets.
++        for key in (
++            "HERMES_KANBAN_TASK", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_DB",
++            "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_CLAIM_LOCK", "HERMES_KANBAN_WORKSPACE",
++            "HERMES_KANBAN_WORKSPACES_ROOT", "HERMES_KANBAN_BRANCH",
++            "HERMES_KANBAN_CLAIM_TTL_SECONDS", "HERMES_PROFILE", "HERMES_SESSION_SOURCE",
++            "HERMES_TENANT",
++        ):
++            value = os.environ.get(key, "")
++            if value:
++                server_env[key] = value
++        if server_env.get("HERMES_KANBAN_TASK"):
++            # ``hermes_subprocess_env`` correctly fences Claude's native Bash descendants.  The
++            # explicitly configured Hermes MCP bridge is different: it is the supervised tool
++            # transport for this exact owner turn, so remove the inherited descendant marker only
++            # inside that bridge while retaining the full claim tuple above.
++            server_env["HERMES_DELEGATED_CHILD_CONTEXT"] = ""
 +        if self.enabled_toolsets is not None:
 +            server_env["HERMES_EXTERNAL_ENABLED_TOOLSETS"] = json.dumps(
 +                self.enabled_toolsets
@@ -1789,6 +1933,7 @@ index 000000000..babe2f207
 +                    result.status_code = 504
 +                    result.interrupted = True
 +                    result.should_retire = True
++                    result.timed_out = True
 +                    self.request_interrupt()
 +                    break
 +            try:
@@ -2178,6 +2323,57 @@ index b03fa7032..d0cbc0988 100644
              await deliver_wake(self.adapter, text=self.synth, session_id=self.session_key, source=_source,
                                 notification_category="diagnostic" if self.wake_diagnostic else "result",
                                 display_text=self.synth.partition("\n")[0])
+diff --git a/gateway/plugin_keyless_inject.py b/gateway/plugin_keyless_inject.py
+index 631e95a39..e8f8cd702 100644
+--- a/gateway/plugin_keyless_inject.py
++++ b/gateway/plugin_keyless_inject.py
+@@ -80,7 +80,7 @@ def resolve(runner, *, plugin_home, calling_session_key: str, plugin_id: str):
+         if live is None:
+             if any(s.route == calling_session_key and s.source is not None and s.source.platform == Platform.LOCAL
+                    for other in all_authorities(runner) if other is not None and other is not authority
+-                   for s in other.sessions.values()):
++                   for s in list(other.sessions.values())):
+                 # Another profile's local session: the keyed path's refusal, naming the plugin's profile.
+                 logger.warning("Plugin message injection refused: plugin=%s session=%s is not a live local session "
+                                "of the plugin's profile home %s", plugin_id, calling_session_key, plugin_home)
+diff --git a/gateway/session_local.py b/gateway/session_local.py
+index f2ce5587b..b6dde518f 100644
+--- a/gateway/session_local.py
++++ b/gateway/session_local.py
+@@ -45,7 +45,7 @@ class LocalSessionAdapter(BasePlatformAdapter):
+             return False
+         original, identity = saved
+         return (source is original and self._identity(source) == identity
+-                and any(live.source is source for live in self.authority.sessions.values()))
++                and any(live.source is source for live in list(self.authority.sessions.values())))
+ 
+     @staticmethod
+     def _identity(source):
+diff --git a/gateway/session_worker_construct.py b/gateway/session_worker_construct.py
+index 8dfc7db2a..2a7bd8bfd 100644
+--- a/gateway/session_worker_construct.py
++++ b/gateway/session_worker_construct.py
+@@ -196,7 +196,7 @@ def route_runtime(policy, frozen, model, key, *, fallback=True):
+ 
+ 
+ def worker_route(policy, construct):
+-    """Child side: the ``api_key`` / ``base_url`` / ``api_mode`` overrides for the worker's agent, resolved
++    """Child side: the ``api_key`` / ``base_url`` / ``api_mode`` / ``credential_pool`` overrides for the worker's agent, resolved
+     as the in-process turn resolves its route (``route_runtime`` with the launch key, if one was bound),
+     from this process's profile home (its HERMES_HOME and ``.env``). The frozen ``model.base_url`` alone
+     is not the route: a per-model api_mode (opencode-go Responses models) and a resolved endpoint
+@@ -222,7 +222,10 @@ def worker_route(policy, construct):
+             and not (frozen.get('model') or {}).get('api_mode')):
+         api_mode = None
+     return {'api_key': construct['api_key'] or runtime.get('api_key'), 'base_url': runtime.get('base_url'),
+-            'api_mode': api_mode}
++            'api_mode': api_mode,
++            # A Kanban worker has no launch key: without the pool it knows neither which Claude account
++            # directory the key belongs to, nor how to rotate on a 401/429.
++            'credential_pool': runtime.get('credential_pool')}
+ 
+ 
+ def checkpoint_agent_kwargs(config):
 diff --git a/hermes_cli/runtime_provider.py b/hermes_cli/runtime_provider.py
 index 52303a4a9..dceb1a8e9 100644
 --- a/hermes_cli/runtime_provider.py
@@ -2702,13 +2898,14 @@ index c10cdb89f..15173264a 100644
      # Prevent auto-seeding from Codex CLI tokens on the host
 diff --git a/tests/agent/transports/test_claude_code_session.py b/tests/agent/transports/test_claude_code_session.py
 new file mode 100644
-index 000000000..75fc74e63
+index 000000000..aedd35c98
 --- /dev/null
 +++ b/tests/agent/transports/test_claude_code_session.py
-@@ -0,0 +1,707 @@
+@@ -0,0 +1,793 @@
 +from __future__ import annotations
 +
 +import json
++import threading
 +import subprocess
 +import time
 +from datetime import datetime
@@ -3413,6 +3610,91 @@ index 000000000..75fc74e63
 +    assert json.loads(server_env["HERMES_EXTERNAL_DISABLED_TOOLSETS"]) == [
 +        "browser"
 +    ]
++
++
++def test_mcp_server_receives_kanban_owner_identity(monkeypatch, tmp_path):
++    identity = {
++        "HERMES_KANBAN_TASK": "t_test",
++        "HERMES_KANBAN_BOARD": "default",
++        "HERMES_KANBAN_DB": str(tmp_path / "kanban.db"),
++        "HERMES_KANBAN_RUN_ID": "42",
++        "HERMES_KANBAN_CLAIM_LOCK": "host:123",
++        "HERMES_KANBAN_WORKSPACE": str(tmp_path / "workspace"),
++        "HERMES_PROFILE": "worker",
++        "HERMES_SESSION_SOURCE": "kanban",
++    }
++    for key, value in identity.items():
++        monkeypatch.setenv(key, value)
++    monkeypatch.setenv("UNRELATED_SECRET", "must-not-cross")
++    session = ClaudeCodeSession(
++        claude_config_dir=str(tmp_path / "claude-account"), cwd=str(tmp_path), model="claude-test")
++
++    server_env = json.loads(session._hermes_mcp_config())["mcpServers"]["hermes-tools"]["env"]
++
++    assert {key: server_env.get(key) for key in identity} == identity
++    assert server_env["HERMES_DELEGATED_CHILD_CONTEXT"] == ""
++    assert "UNRELATED_SECRET" not in server_env
++
++
++def test_ceiling_expiry_is_marked_as_a_timeout(monkeypatch, tmp_path):
++    # `interrupted` alone cannot carry this: a user /stop sets it too, and the
++    # caller has to tell an operator cancellation from a deadline it enforced
++    # itself before it can report the run as failed.
++    lines = [(0.05, _line({"type": "tool_progress", "tool_name": "Bash"}))] * 200
++    process = _ScheduledProcess(lines)
++    session = _session_over(monkeypatch, tmp_path, process)
++
++    result = session.run_turn(prompt="hello", timeout=1.0, idle_timeout=30.0)
++
++    assert result.timed_out is True
++    assert "exceeded its 1s ceiling" in result.error
++
++
++def test_silence_expiry_is_marked_as_a_timeout(monkeypatch, tmp_path):
++    process = _ScheduledProcess([])
++    session = _session_over(monkeypatch, tmp_path, process)
++
++    result = session.run_turn(prompt="hello", timeout=30.0, idle_timeout=1.0)
++
++    assert result.timed_out is True
++    assert "went silent for 1s" in result.error
++
++
++def test_a_delivered_turn_is_never_marked_as_a_timeout(monkeypatch, tmp_path):
++    process = _FakeProcess([
++        _line({"type": "result", "subtype": "success", "result": "done"}),
++    ])
++    session = _session_over(monkeypatch, tmp_path, process)
++
++    result = session.run_turn(prompt="hello", timeout=30.0, idle_timeout=30.0)
++
++    assert result.error is None
++    assert result.timed_out is False
++
++
++def test_user_interrupt_is_not_marked_as_a_timeout(monkeypatch, tmp_path):
++    # A /stop must not be filed as a failed run: the operator ended this turn
++    # deliberately, and the card it was serving is not broken. The interrupt
++    # has to arrive *during* the turn — run_turn clears the event on entry, so
++    # requesting it beforehand would prove nothing.
++    process = _ScheduledProcess([(0.05, _line({"type": "tool_progress"}))] * 100)
++    session = _session_over(monkeypatch, tmp_path, process)
++    threading.Timer(0.3, session.request_interrupt).start()
++
++    result = session.run_turn(prompt="hello", timeout=30.0, idle_timeout=30.0)
++
++    assert result.interrupted is True
++    assert result.timed_out is False
++    assert result.error is None
++
++
++def test_mcp_startup_allowance_yields_to_the_operator(monkeypatch, tmp_path):
++    session = ClaudeCodeSession(
++        claude_config_dir=str(tmp_path / "claude-account"), cwd=str(tmp_path), model="claude-test")
++    monkeypatch.delenv("MCP_TIMEOUT", raising=False)
++    assert session._environment()["MCP_TIMEOUT"] == "120000"
++    monkeypatch.setenv("MCP_TIMEOUT", "45000")
++    assert session._environment()["MCP_TIMEOUT"] == "45000"
 diff --git a/tests/agent/transports/test_hermes_tools_mcp_server.py b/tests/agent/transports/test_hermes_tools_mcp_server.py
 index b6134302d..829f68e9f 100644
 --- a/tests/agent/transports/test_hermes_tools_mcp_server.py
@@ -3816,12 +4098,145 @@ index f6b63baa0..d6bad067b 100644
  def test_notifier_wakeup_uses_subscription_chat_type(tmp_path, monkeypatch):
      db_path = tmp_path / "chat-type-wakeup.db"
      monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+diff --git a/tests/gateway/test_live_sessions_cross_thread.py b/tests/gateway/test_live_sessions_cross_thread.py
+new file mode 100644
+index 000000000..a51c765ca
+--- /dev/null
++++ b/tests/gateway/test_live_sessions_cross_thread.py
+@@ -0,0 +1,61 @@
++"""Turn workers and plugin threads read ``authority.sessions`` while the owner loop adds and drops
++conversations: a reader off the loop walks a snapshot, or its turn dies with ``RuntimeError:
++dictionary changed size during iteration``."""
++import threading
++from types import SimpleNamespace
++
++from gateway import plugin_keyless_inject, session_authorities
++from gateway.config import Platform
++from gateway.session import SessionSource
++from gateway.session_local import LocalSessionAdapter
++
++
++def _source(chat_id):
++    return SessionSource(platform=Platform.LOCAL, chat_id=chat_id, chat_type='dm', user_id='u')
++
++
++class _LoopAddsWhileRead:
++    """A live session whose first read lets another thread (the owner loop) publish a new one."""
++
++    def __init__(self, sessions, source, route):
++        self._sessions, self._source, self._route = sessions, source, route
++
++    def _publish(self):
++        owner = threading.Thread(target=self._sessions.setdefault, args=('new', SimpleNamespace(source=None, route='new')))
++        owner.start()
++        owner.join()
++
++    @property
++    def source(self):
++        self._publish()
++        return self._source
++
++    @property
++    def route(self):
++        self._publish()
++        return self._route
++
++
++def test_authorize_source_survives_a_session_published_meanwhile():
++    sessions = {}
++    adapter = LocalSessionAdapter(SimpleNamespace(sessions=sessions, runner=None))
++    mine = _source('mine')
++    adapter.register_source(mine)
++    sessions['other'] = _LoopAddsWhileRead(sessions, _source('other'), 'other')
++    sessions['mine'] = SimpleNamespace(source=mine, route='mine')
++    assert adapter.authorize_source(mine)
++    assert 'new' in sessions
++    del sessions['mine']
++    assert not adapter.authorize_source(mine)
++
++
++def test_keyless_inject_survives_a_session_published_in_another_profile(monkeypatch, tmp_path):
++    other = {}
++    other['a'] = _LoopAddsWhileRead(other, _source('a'), 'a')
++    other['b'] = SimpleNamespace(source=_source('b'), route='b')
++    own, foreign = SimpleNamespace(sessions={}), SimpleNamespace(sessions=other)
++    monkeypatch.setattr(session_authorities, 'authority_for_home', lambda *_a: own)
++    monkeypatch.setattr(session_authorities, 'all_authorities', lambda *_a: [own, foreign])
++    assert plugin_keyless_inject.resolve(
++        SimpleNamespace(), plugin_home=tmp_path, calling_session_key='missing', plugin_id='p') is None
++    assert 'new' in other
+diff --git a/tests/gateway/test_worker_credential_pool.py b/tests/gateway/test_worker_credential_pool.py
+new file mode 100644
+index 000000000..8f7a32494
+--- /dev/null
++++ b/tests/gateway/test_worker_credential_pool.py
+@@ -0,0 +1,60 @@
++"""A managed worker without a launch key gets the profile's credential pool: that is where it learns which
++Claude account directory its key belongs to, and what it rotates to on a 401/429."""
++import json
++import os
++from types import SimpleNamespace
++
++
++def test_keyless_worker_route_carries_the_profile_pool(monkeypatch):
++    from gateway import session_worker_construct as construct
++
++    pool = object()
++    monkeypatch.setattr(construct, "route_runtime", lambda *a, **k: ({
++        "api_key": "pool-token", "base_url": "acp://claude-code", "provider": "anthropic",
++        "api_mode": "claude_code", "credential_pool": pool}, None))
++    policy = SimpleNamespace(effective=lambda: ({"model": {"provider": "anthropic"}}, "claude-test"))
++    route = construct.worker_route(policy, {"api_key": None})
++    assert route["credential_pool"] is pool
++    assert (route["api_key"], route["api_mode"], route["base_url"]) == (
++        "pool-token", "claude_code", "acp://claude-code")
++
++
++def test_worker_agent_binds_and_rotates_the_account_directory(tmp_path, monkeypatch):
++    """The whole child path with setup-token rows as they are on disk (expiresAt 0, no refresh token)."""
++    from tests.gateway.test_managed_turn_contract import assignment
++    from tests.gateway.test_managed_worker_route_key import _execute
++
++    frame, _ = assignment(tmp_path, monkeypatch)
++    rows = []
++    for index, name in enumerate(("one", "two")):
++        folder = tmp_path / name
++        folder.mkdir()
++        (folder / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
++            "accessToken": f"sk-ant-oat01-fake-{name}", "refreshToken": "", "expiresAt": 0}}))
++        rows.append({"id": name, "label": name, "auth_type": "oauth", "priority": index, "source": "claude_code",
++                     "claude_config_dir": str(folder), "expires_at_ms": 0})
++    home = os.environ["HERMES_HOME"]
++    os.makedirs(home, exist_ok=True)
++    with open(os.path.join(home, "auth.json"), "w", encoding="utf-8") as handle:
++        json.dump({"version": 1, "providers": {}, "credential_pool": {"anthropic": rows}}, handle)
++    with open(os.path.join(home, "config.yaml"), "w", encoding="utf-8") as handle:  # else the rows are pruned
++        handle.write("model:\n  provider: anthropic\n  anthropic_runtime: claude_code\n")
++    config = json.loads(frame["policy"]["config_json"])
++    config["model"] = {"default": "claude-test", "provider": "anthropic", "anthropic_runtime": "claude_code"}
++    request = {k: v for k, v in json.loads(frame["policy"]["request_json"]).items() if k not in ("provider", "base_url")}
++    frame = {**frame, "api_key": None, "policy": {**frame["policy"], "model": "claude-test",
++             "config_json": json.dumps(config), "request_json": json.dumps(request)}}
++    from run_agent import AIAgent  # before _execute replaces it
++    built = _execute(frame, monkeypatch)
++    pool = built["credential_pool"]
++    assert built["api_mode"] == "claude_code"
++    assert [row.runtime_api_key for row in pool.entries()] == ["sk-ant-oat01-fake-one", "sk-ant-oat01-fake-two"]
++
++    agent = AIAgent(**{k: built[k] for k in ("api_key", "base_url", "api_mode", "credential_pool")},
++                    provider="anthropic", model="claude-test", quiet_mode=True, skip_memory=True,
++                    skip_context_files=True, enabled_toolsets=[])
++    assert agent._client_kwargs["claude_config_dir"] == str(tmp_path / "one")
++    recovered, _ = agent._recover_with_credential_pool(
++        status_code=429, has_retried_429=False, error_context={"reason": "claude_code_runtime"})
++    assert recovered
++    assert agent._client_kwargs["claude_config_dir"] == str(tmp_path / "two")
 diff --git a/tests/run_agent/test_claude_code_runtime.py b/tests/run_agent/test_claude_code_runtime.py
 new file mode 100644
-index 000000000..959d5ae15
+index 000000000..66404eeb3
 --- /dev/null
 +++ b/tests/run_agent/test_claude_code_runtime.py
-@@ -0,0 +1,417 @@
+@@ -0,0 +1,618 @@
 +from __future__ import annotations
 +
 +from pathlib import Path
@@ -3831,7 +4246,13 @@ index 000000000..959d5ae15
 +import pytest
 +import run_agent
 +from agent.credential_pool import PooledCredential
-+from agent.transports.claude_code_session import ClaudeCodeSession, ClaudeTurnResult
++from agent.claude_runtime import _resolve_turn_budget
++from agent.transports.claude_code_session import (
++    _DEFAULT_IDLE_TIMEOUT,
++    _DEFAULT_TURN_TIMEOUT,
++    ClaudeCodeSession,
++    ClaudeTurnResult,
++)
 +from hermes_cli.runtime_provider import _VALID_API_MODES, _resolve_runtime_from_pool_entry
 +
 +
@@ -3915,7 +4336,7 @@ index 000000000..959d5ae15
 +
 +
 +def test_agent_runtime_streams_and_never_reexecutes_projected_tools(monkeypatch):
-+    def fake_run_turn(self, *, prompt, timeout=900.0):
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
 +        self.on_text_delta("work")
 +        self.on_tool_started("Bash", {"command": "printf ok"})
 +        self.on_tool_completed("Bash")
@@ -3984,7 +4405,7 @@ index 000000000..959d5ae15
 +    answer = "GPU status and the independent review plan."
 +    wake_ack = "Waiting. The harness will wake me on task completion."
 +
-+    def fake_run_turn(self, *, prompt, timeout=900.0):
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
 +        return ClaudeTurnResult(
 +            final_text=wake_ack,
 +            projected_messages=[
@@ -4097,7 +4518,7 @@ index 000000000..959d5ae15
 +        lambda config_dir: f"token:{Path(config_dir).name}",
 +    )
 +
-+    def fake_run_turn(self, *, prompt, timeout=900.0):
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
 +        calls.append((self.claude_config_dir, self.oauth_token))
 +        if self.claude_config_dir.endswith("claude-a"):
 +            return ClaudeTurnResult(
@@ -4148,7 +4569,7 @@ index 000000000..959d5ae15
 +        lambda config_dir: f"token:{Path(config_dir).name}",
 +    )
 +
-+    def fake_run_turn(self, *, prompt, timeout=900.0):
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
 +        if self.claude_config_dir.endswith("claude-capped"):
 +            notice = "You've hit your weekly limit · resets Jul 31 at 4am (Europe/Rome)"
 +            return ClaudeTurnResult(
@@ -4189,7 +4610,7 @@ index 000000000..959d5ae15
 +    """With the pool dry the cap still must not read as a completed turn."""
 +    notice = "You've hit your weekly limit · resets Jul 31 at 4am (Europe/Rome)"
 +
-+    def fake_run_turn(self, *, prompt, timeout=900.0):
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
 +        return ClaudeTurnResult(final_text=notice, error=notice, status_code=429)
 +
 +    monkeypatch.setattr(ClaudeCodeSession, "run_turn", fake_run_turn)
@@ -4207,7 +4628,7 @@ index 000000000..959d5ae15
 +
 +
 +def test_failover_never_replays_after_native_tool_started(monkeypatch):
-+    def fake_run_turn(self, *, prompt, timeout=900.0):
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
 +        return ClaudeTurnResult(
 +            error="rate limit after tool",
 +            status_code=429,
@@ -4239,3 +4660,198 @@ index 000000000..959d5ae15
 +    assert result["completed"] is False
 +    assert result["partial"] is True
 +    agent._recover_with_credential_pool.assert_not_called()
++
++
++def _board_with_allowance(tmp_path, task_id, allowance):
++    """A minimal Kanban board carrying one card's runtime budget."""
++    import sqlite3
++
++    db_path = tmp_path / "kanban.db"
++    conn = sqlite3.connect(db_path)
++    conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, max_runtime_seconds INTEGER)")
++    conn.execute(
++        "INSERT INTO tasks (id, max_runtime_seconds) VALUES (?, ?)",
++        (task_id, allowance),
++    )
++    conn.commit()
++    conn.close()
++    return db_path
++
++
++def _clear_budget_env(monkeypatch):
++    for name in (
++        "HERMES_CLAUDE_TURN_TIMEOUT",
++        "HERMES_CLAUDE_IDLE_TIMEOUT",
++        "HERMES_KANBAN_TASK",
++        "HERMES_KANBAN_DB",
++    ):
++        monkeypatch.delenv(name, raising=False)
++
++
++def _no_config(monkeypatch):
++    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: {})
++
++
++def test_turn_budget_falls_back_to_the_transport_defaults(monkeypatch):
++    _clear_budget_env(monkeypatch)
++    _no_config(monkeypatch)
++
++    assert _resolve_turn_budget() == (_DEFAULT_TURN_TIMEOUT, _DEFAULT_IDLE_TIMEOUT)
++
++
++def test_kanban_card_allowance_raises_the_turn_ceiling(monkeypatch, tmp_path):
++    """Cards budgeted above the constant ceiling could not finish however well
++    they behaved: the board handed out three hours and the turn died at one.
++    """
++    _clear_budget_env(monkeypatch)
++    _no_config(monkeypatch)
++    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_long")
++    monkeypatch.setenv(
++        "HERMES_KANBAN_DB", str(_board_with_allowance(tmp_path, "t_long", 10800))
++    )
++
++    assert _resolve_turn_budget()[0] == 10800.0
++
++
++def test_operator_override_outranks_the_card_allowance(monkeypatch, tmp_path):
++    _clear_budget_env(monkeypatch)
++    _no_config(monkeypatch)
++    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_long")
++    monkeypatch.setenv(
++        "HERMES_KANBAN_DB", str(_board_with_allowance(tmp_path, "t_long", 10800))
++    )
++    monkeypatch.setenv("HERMES_CLAUDE_TURN_TIMEOUT", "7200")
++
++    assert _resolve_turn_budget()[0] == 7200.0
++
++
++def test_env_outranks_config_for_the_turn_ceiling(monkeypatch):
++    _clear_budget_env(monkeypatch)
++    monkeypatch.setattr(
++        "hermes_cli.config.load_config_readonly",
++        lambda: {"agent": {"claude_code_turn_timeout": 5400}},
++    )
++    assert _resolve_turn_budget()[0] == 5400.0
++
++    monkeypatch.setenv("HERMES_CLAUDE_TURN_TIMEOUT", "1800")
++    assert _resolve_turn_budget()[0] == 1800.0
++
++
++def test_an_unusable_override_falls_through_instead_of_disabling_the_turn(monkeypatch):
++    # Zero would expire the turn before Claude emits its first byte, so an
++    # operator typo must not be honoured as a deadline.
++    _clear_budget_env(monkeypatch)
++    _no_config(monkeypatch)
++    for bad in ("0", "-1", "later", ""):
++        monkeypatch.setenv("HERMES_CLAUDE_TURN_TIMEOUT", bad)
++        assert _resolve_turn_budget()[0] == _DEFAULT_TURN_TIMEOUT
++
++
++def test_a_missing_board_does_not_break_the_turn(monkeypatch, tmp_path):
++    _clear_budget_env(monkeypatch)
++    _no_config(monkeypatch)
++    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_absent")
++    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "nowhere.db"))
++
++    assert _resolve_turn_budget()[0] == _DEFAULT_TURN_TIMEOUT
++
++
++def test_silence_budget_never_outlives_the_ceiling(monkeypatch):
++    # A silence budget above the ceiling can never be reached, so every wedged
++    # turn would be reported as "slow" instead of "stuck".
++    _clear_budget_env(monkeypatch)
++    _no_config(monkeypatch)
++    monkeypatch.setenv("HERMES_CLAUDE_TURN_TIMEOUT", "60")
++
++    assert _resolve_turn_budget() == (60.0, 60.0)
++
++
++def test_timed_out_turn_is_reported_as_a_failed_run(monkeypatch):
++    """A turn killed by its own deadline says so.
++
++    ``completed=False`` and ``partial`` also describe an operator /stop, so on
++    their own they do not tell the caller that the run failed, or why.
++    """
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
++        return ClaudeTurnResult(
++            error="Claude Code turn exceeded its 3600s ceiling",
++            status_code=504,
++            interrupted=True,
++            should_retire=True,
++            timed_out=True,
++        )
++
++    monkeypatch.setattr(ClaudeCodeSession, "run_turn", fake_run_turn)
++    agent = _make_agent()
++    pool = MagicMock()
++    pool.entries.return_value = [SimpleNamespace()]
++    agent._credential_pool = pool
++
++    result = agent.run_conversation("work for an hour")
++
++    assert result["failed"] is True
++    assert result["failure_reason"] == "turn_timeout"
++    assert result["completed"] is False
++
++
++def test_an_ordinary_error_is_not_reported_as_a_timeout(monkeypatch):
++    # The stamp must stay pinned to the deadline. A cap notice or an auth
++    # failure is a different class of failure and is routed elsewhere.
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
++        return ClaudeTurnResult(error="not logged in", status_code=401)
++
++    monkeypatch.setattr(ClaudeCodeSession, "run_turn", fake_run_turn)
++    agent = _make_agent()
++    pool = MagicMock()
++    pool.entries.return_value = [SimpleNamespace()]
++    agent._credential_pool = pool
++    agent._recover_with_credential_pool = MagicMock(return_value=(False, False))
++
++    result = agent.run_conversation("annotate")
++
++    assert result.get("failure_reason") is None
++    assert result.get("failed") is not True
++
++
++def test_the_resolved_budget_reaches_the_session(monkeypatch):
++    # Resolving the budget is worthless if the transport never receives it.
++    _clear_budget_env(monkeypatch)
++    _no_config(monkeypatch)
++    monkeypatch.setenv("HERMES_CLAUDE_TURN_TIMEOUT", "1234")
++    monkeypatch.setenv("HERMES_CLAUDE_IDLE_TIMEOUT", "56")
++    seen = {}
++
++    def fake_run_turn(self, *, prompt, timeout=None, idle_timeout=None):
++        seen["timeout"] = timeout
++        seen["idle_timeout"] = idle_timeout
++        return ClaudeTurnResult(final_text="ok")
++
++    monkeypatch.setattr(ClaudeCodeSession, "run_turn", fake_run_turn)
++    agent = _make_agent()
++    pool = MagicMock()
++    pool.entries.return_value = [SimpleNamespace()]
++    agent._credential_pool = pool
++    with patch.object(agent, "_spawn_background_review", return_value=None):
++        agent.run_conversation("hello")
++
++    assert seen == {"timeout": 1234.0, "idle_timeout": 56.0}
++
++
++def test_turn_usage_is_queued_on_the_session_store(monkeypatch):
++    # A managed worker's store only has the queued write; a direct update
++    # raised AttributeError there and the turn's usage was silently lost.
++    monkeypatch.setattr(ClaudeCodeSession, "run_turn", lambda self, **_kw: ClaudeTurnResult(
++        final_text="ok", token_usage={"input_tokens": 7, "output_tokens": 3}))
++    agent = _make_agent()
++    pool = MagicMock()
++    pool.entries.return_value = [SimpleNamespace()]
++    agent._credential_pool = pool
++    agent._session_db = MagicMock(spec=["queue_token_counts"])
++    agent._session_db_created = True
++    agent.session_id = "s"
++    with patch.object(agent, "_spawn_background_review", return_value=None), \
++            patch.object(agent, "_persist_session", return_value=None):
++        agent.run_conversation("hello")
++
++    usage = agent._session_db.queue_token_counts.call_args.kwargs
++    assert (usage["input_tokens"], usage["output_tokens"]) == (7, 3)

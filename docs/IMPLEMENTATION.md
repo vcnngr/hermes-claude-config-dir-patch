@@ -11,6 +11,34 @@ opt-outs still apply. The MCP bridge uses the active profile's home and
 respects disabled toolsets. Kanban origin matching lives in
 `gateway/kanban_watchers_notifier.py`.
 
+Rules specific to this port:
+
+- A scoped row with no expiry and no refresh token is a `claude setup-token`
+  login. `CredentialPool` does not ask for its refresh: that would empty the
+  pool and move the turn off the Claude Code runtime.
+- `gateway/session_worker_construct.py` hands the resolved `credential_pool` to
+  a managed worker. A worker started without a launch key has no other way to
+  know which account directory its token belongs to, or to rotate.
+- The MCP bridge receives a closed list of Kanban/session identity variables.
+  Card ownership is checked from the environment, so without them every
+  lifecycle call from a worker is refused. No other variable is forwarded.
+- `MCP_TIMEOUT` defaults to 120000 ms for the Claude child. Claude Code drops an
+  MCP server that has not answered in 30 s and runs the turn without it. A
+  value already in the environment is kept.
+- Usage goes through `queue_token_counts`; a managed worker's session store has
+  no direct update.
+- The turn ceiling resolves as env, `config.yaml`, the card's
+  `max_runtime_seconds` (read-only from `HERMES_KANBAN_DB`), default. It is
+  resolved once per turn, so a rotation does not move the deadline. Zero and
+  negative overrides are ignored.
+- `timed_out` separates a deadline from an operator `/stop`, which also sets
+  `interrupted`. Only the deadline sets `failed` and
+  `failure_reason: turn_timeout`.
+- `authority.sessions` is read over a snapshot in `gateway/session_local.py` and
+  `gateway/plugin_keyless_inject.py`. Turn and plugin threads read it while the
+  owner loop adds and drops sessions, which raised `dictionary changed size
+  during iteration`. This defect is upstream's, not specific to Claude accounts.
+
 ## Problem
 
 Unpatched Hermes reads one ambient Claude Code identity:
