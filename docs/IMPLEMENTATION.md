@@ -29,8 +29,75 @@ Rules specific to this port:
   no direct update.
 - The turn ceiling resolves as env, `config.yaml`, the card's
   `max_runtime_seconds` (read-only from `HERMES_KANBAN_DB`), default. It is
-  resolved once per turn, so a rotation does not move the deadline. Zero and
-  negative overrides are ignored.
+  resolved once per turn into one monotonic deadline, and that instant, not a
+  remainder, is what every attempt receives: after a 401/429 rotation the next
+  account gets only the time left, even under a second. The silence budget
+  starts over with each attempt. Zero and negative overrides are ignored.
+- The count starts in `run_claude_code_turn`, once the prompt is composed and
+  the budget resolved, just before the first account is selected. What comes
+  earlier (agent construction, credential pool load, first imports, prompt
+  assembly) is not counted; on a cold start that can add about a second to what
+  the user waits.
+- `ClaudeCodeSession.run_turn` checks the deadline after the status callback,
+  the session setup, and the building of the command and environment, right
+  before `Popen`. Past it no process starts, on the first attempt too. The start
+  itself cannot be interrupted: if the time runs out during `Popen` the process
+  exists, but it is not given the prompt and is terminated. A caller that passes
+  only `timeout` gets that duration counted from its own call.
+- What Claude sends is judged by its arrival. The stdout reader stamps each line
+  with `time.monotonic()` as it queues it, under the queue's lock, and the read
+  loop compares that stamp with the deadline before it parses the line:
+  - an answer, a 401/429 or the end of the output that arrives at or past the
+    deadline is dropped unread. The turn ends as `turn_timeout`, its process is
+    terminated and the account is not rotated;
+  - a line that arrived in time is not made late by being read late;
+  - once an in-time answer has been accepted the stream is drained. Lines that
+    arrive past the deadline are drained too, but they do not change the answer.
+- "Arrival" is the moment a line enters the queue. The reader needs a short time
+  between reading a line and queueing it. If the host stalls right there, an
+  answer that was read just before the deadline counts as late.
+- A user stop is judged by the time of the first request, recorded by `TurnStop`
+  when it reaches this runtime. All the attempts of a turn share that record, so a
+  stop between two accounts, or during the retry status, is kept:
+  - before the deadline, the turn is interrupted, even if the loop notices later
+    or the output ends after the deadline. It wins over an answer that arrived in
+    time but has not been accepted yet;
+  - at or past the deadline, the turn is failed with `turn_timeout`. This also
+    holds when an in-time answer was still waiting to be read;
+  - after an answer has been accepted, a stop at any time marks the turn
+    interrupted, not failed, and the text of the answer is kept.
+- The runtime's shared `TurnStop` is never replaced or cleared. A session built
+  without one uses its own, which lasts for one call of `run_turn` and is replaced
+  when that call returns or raises. A stop asked for between two calls, or before
+  the first, ends the next call and is then spent.
+- `ClaudeCodeSession.settle` is the one function that weighs a stop against the
+  deadline. It is called before a start, when a start or the prompt write fails,
+  before the prompt is written, before and after each wait on the queue, when the
+  output ends without an answer, and in the account loop.
+- The session ends its own process (deadline, silence, cleanup) through
+  `_terminate`, which does not record a stop.
+- `request_interrupt` does not know who asked. `AIAgent.interrupt()` also carries
+  requests made by Hermes itself, such as a gateway shutdown, a lost turn lease,
+  an inactivity watchdog or a parent agent. They count as a stop, as before.
+- After a stop, or once the time is up, no new attempt starts and the account is
+  not changed: a 401/429 handled past the deadline ends the turn as
+  `turn_timeout` without reaching the credential pool. An account change already
+  under way at that moment is completed, but no process starts with it.
+- A stop that arrives before `run_claude_code_turn` begins (memory lookup, context
+  compression) does not reach this runtime, as before.
+- Outside the arrival rule: stderr lines carry no stamp, and the exit code is read
+  after the output ends. They can only turn an attempt without an answer into an
+  error, and a 401/429 found there passes the same checks before the next attempt.
+  The silence budget is measured by the read loop, not by arrival.
+- `api_calls` leaves out attempts whose prompt was withheld because the time was
+  up or the user had stopped the turn. A start that fails for another reason, such
+  as a missing executable, counts as one, as before.
+- Not bounded by the deadline: up to 30 s of stream draining and 10 s of process
+  shutdown after an attempt ends, handling the lines that arrived in time,
+  writing the prompt to a process that never reads it, and a callback that
+  blocks. The time they take counts, but they are not cut short.
+- Draining stops 30 s after the answer. Lines still queued at that point can be
+  lost, even if they arrived in time. The accepted answer is not affected.
 - `timed_out` separates a deadline from an operator `/stop`, which also sets
   `interrupted`. Only the deadline sets `failed` and
   `failure_reason: turn_timeout`.
@@ -94,6 +161,7 @@ selected pool entry
   -> project completed assistant/tool events into Hermes session history
   -> compose standalone assistant blocks for complete gateway delivery
   -> classify 401/429 and rotate before tool execution only
+     (within the same turn deadline on v1.1.2)
 ```
 
 Turn bounding sits in the same read loop. Two budgets run in parallel:
@@ -122,8 +190,9 @@ ceiling is a bound on Claude's behaviour, not an unconditional one on the
 caller's.
 
 Once the terminal `result` arrives, both deadlines stop applying and the stream
-is drained for `_POST_RESULT_GRACE` so nothing that follows is lost and the
-process can close its own pipe. A nonzero exit is likewise ignored after
+is drained for up to `_POST_RESULT_GRACE`, so that what follows can still be
+handled and the process can close its own pipe. On v1.1.2 a line that arrives past the ceiling is
+drained without being used. A nonzero exit is likewise ignored after
 `saw_result`, since past the grace period the kill was ours. The rule is that a
 delivered answer is never retracted — the defect upstream fixed for the sibling
 runtime in #58432. Breaking out of the loop at `result` instead would be

@@ -8,9 +8,9 @@ with the release's test dependencies. Keep its Git metadata outside the
 real Hermes home so the test guard can enforce profile isolation.
 
 That run was on the first v1.1.2 patch. The current patch was run on Linux with
-Python 3.14: the same 11 files gave 295 passed and 31 skipped (macOS Keychain
+Python 3.14: the same 11 files gave 359 passed and 31 skipped (macOS Keychain
 tests, whose code did not change), and the 9 files in the second command gave
-79 passed. macOS was not run again.
+79 passed. The current patch was not run on macOS.
 
 ```bash
 scripts/run_tests.sh \
@@ -36,6 +36,27 @@ scripts/run_tests.sh \
 ```
 
 Each fix made after the first v1.1.2 patch has a test that fails without it.
+
+The turn ceiling across a rotation is tested with fake `claude` executables run
+by the real loop and transport: a 401/429 after 1.4 s and an answer 1.4 s later
+under a 2 s ceiling must end as `turn_timeout`, and a rotation that fits the
+ceiling still succeeds. When the time runs out in a slow status callback, in the
+session setup or while the environment is built, the second process must not
+start. The same is checked for the first attempt.
+
+The arrival rule is tested on a clock that only the test moves. An answer, a 429
+and an end of output that arrive while the read loop is held inside its wait must
+end as `turn_timeout`. An answer that arrived in time and is read much later must
+succeed, and a late line must not replace it. With the real loop, a late 429 must
+not reach the credential pool or start another account.
+
+The stop rule is tested on the same clock: a stop in time followed by a late end or
+a late answer, a stop and an answer both in time, a late answer followed by a late
+stop, a late stop of a silent turn, a stop after an accepted answer, and a stop
+during the setup, the start, the prompt write and the process exit. With the real
+loop, a stop that lands between two accounts or during the retry status must keep
+the second process from starting. A session used for two turns must not carry the
+stop of the first into the second, while a stop shared by the runtime must stay.
 
 Installer v0.2.0 passed 13 tests (`python3 -m pytest -q tests` in this
 repository). A clean v1.1.2 checkout passed install, status, repeat install
